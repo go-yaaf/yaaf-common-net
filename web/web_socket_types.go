@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"sync"
 )
 
 const (
@@ -120,16 +121,27 @@ type IWSClient interface {
 // MessageFactoryFunc is a function that creates a new message instance
 type MessageFactoryFunc func() IWSMessage
 
-var messageFactories = map[int]MessageFactoryFunc{}
+var (
+	messageFactoriesMu sync.RWMutex
+	messageFactories   = map[int]MessageFactoryFunc{}
+)
 
 // AddMessageFactory adds a message factory for a given opcode
 func AddMessageFactory(opcode int, f MessageFactoryFunc) {
+	if f == nil {
+		return
+	}
+	messageFactoriesMu.Lock()
 	messageFactories[opcode] = f
+	messageFactoriesMu.Unlock()
 }
 
 // GetMessageFactoryFunc returns the message factory for a given opcode
 func GetMessageFactoryFunc(opcode int) MessageFactoryFunc {
-	return messageFactories[opcode]
+	messageFactoriesMu.RLock()
+	f := messageFactories[opcode]
+	messageFactoriesMu.RUnlock()
+	return f
 }
 
 // JsonDecoder is a JSON message decoder
@@ -154,7 +166,11 @@ func (_ JsonDecoder) Decode(buffer []byte) (msg IWSMessage, err error) {
 		return nil, err
 	}
 
-	if mf, ok := messageFactories[bm.MessageCode()]; ok {
+	messageFactoriesMu.RLock()
+	mf, ok := messageFactories[bm.MessageCode()]
+	messageFactoriesMu.RUnlock()
+
+	if ok {
 		msg = mf()
 		if err = json.Unmarshal(buffer, msg); err != nil {
 			return nil, err

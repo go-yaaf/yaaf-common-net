@@ -2,6 +2,7 @@ package web
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -17,7 +18,21 @@ type RestEntry struct {
 
 // ID returns the unique ID of the REST entry
 func (b *RestEntry) ID(base string) string {
-	return fmt.Sprintf("%s %s%s", b.Method, base, b.Path)
+	return fmt.Sprintf("%s %s", b.Method, joinRoutePath(base, b.Path))
+}
+
+func joinRoutePath(base, sub string) string {
+	base = strings.TrimRight(base, "/")
+	if base == "" && sub == "" {
+		return "/"
+	}
+	if sub == "" {
+		return base
+	}
+	if !strings.HasPrefix(sub, "/") {
+		sub = "/" + sub
+	}
+	return base + sub
 }
 
 // RestEndpoint is a group of RestEntry

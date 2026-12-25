@@ -70,14 +70,13 @@ func (h *HeroesEndPoint) RestEntries() (restEntries []RestEntry) {
 }
 
 func (h *HeroesEndPoint) handler(c *gin.Context) {
-	// Get token data
-	td := h.GetTokenData(c)
-	if td == nil {
-		return
+	subject := "anonymous"
+	if td := h.GetTokenData(c); td != nil {
+		subject = td.SubjectId
 	}
 
 	path := c.FullPath()
-	c.JSON(http.StatusOK, NewActionResponse(path, td.SubjectId))
+	c.JSON(http.StatusOK, NewActionResponse(path, subject))
 }
 
 // endregion

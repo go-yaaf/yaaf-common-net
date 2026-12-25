@@ -4,97 +4,145 @@ import (
 	"sync"
 )
 
-// DefaultClientRegistry is the basic implementation of web socket client registry
-// It is used by web socket server to manage and track all the connected web socket clients
+// DefaultClientRegistry is the basic implementation of a WebSocket client registry.
+// It is used by the WebSocket server to track connected clients safely across goroutines.
 type DefaultClientRegistry struct {
 	sync.RWMutex
 	Connections map[string]IWSClient
 	register    chan IWSClient
 	unregister  chan IWSClient
 	broadcast   chan []byte
+	stop        chan struct{}
+	stopOnce    sync.Once
 }
 
-// NewClientRegistry factory method
+// NewClientRegistry creates a new DefaultClientRegistry with initialized channels.
 func NewClientRegistry(group string) IWSClientRegistry {
 	return &DefaultClientRegistry{
 		Connections: make(map[string]IWSClient),
+		register:    make(chan IWSClient, 64),
+		unregister:  make(chan IWSClient, 64),
+		broadcast:   make(chan []byte, 64),
+		stop:        make(chan struct{}),
 	}
 }
 
-// Start Initialize registry
+// Start runs the registry event loop until Stop is called.
 func (r *DefaultClientRegistry) Start() {
 	for {
 		select {
+		case <-r.stop:
+			return
 		case c := <-r.register:
-			r.Lock()
-			r.Connections[c.ID()] = c
-			r.Unlock()
+			r.RegisterClient(c)
 		case c := <-r.unregister:
-			r.Lock()
-			r.removeClient(c.ID())
-			r.Unlock()
+			r.UnregisterClient(c)
 		case msg := <-r.broadcast:
-			r.Lock()
-			for _, c := range r.Connections {
-				_ = c.SendRaw(msg)
-			}
-			r.Unlock()
+			r.Broadcast(msg)
 		}
 	}
 }
 
-func (r *DefaultClientRegistry) removeClient(id string) {
-	if conn, ok := r.Connections[id]; ok {
-		delete(r.Connections, id)
-		_ = conn.Close()
-	}
+// Stop halts the event loop and closes all connected clients outside the registry lock.
+func (r *DefaultClientRegistry) Stop() {
+	r.stopOnce.Do(func() {
+		if r.stop != nil {
+			close(r.stop)
+		}
+
+		r.Lock()
+		clients := make([]IWSClient, 0, len(r.Connections))
+		for id, c := range r.Connections {
+			clients = append(clients, c)
+			delete(r.Connections, id)
+		}
+		r.Unlock()
+
+		for _, c := range clients {
+			_ = c.Close()
+		}
+	})
 }
 
-// RegisterClient Register new connected client
+// RegisterClient registers a newly connected client.
 func (r *DefaultClientRegistry) RegisterClient(wsc IWSClient) {
-
-	if r.Connections == nil || wsc == nil {
+	if wsc == nil {
 		return
 	}
 
 	r.Lock()
+	if r.Connections == nil {
+		r.Connections = make(map[string]IWSClient)
+	}
 	r.Connections[wsc.ID()] = wsc
 	r.Unlock()
 }
 
-// UnregisterClient Unregister disconnected client
-func (r *DefaultClientRegistry) UnregisterClient(wsc IWSClient) {
+// TryRegisterClient atomically checks maxClients and registers wsc if under capacity.
+func (r *DefaultClientRegistry) TryRegisterClient(wsc IWSClient, maxClients int) bool {
+	if wsc == nil {
+		return false
+	}
+
 	r.Lock()
-	if conn, ok := r.Connections[wsc.ID()]; ok {
+	if r.Connections == nil {
+		r.Connections = make(map[string]IWSClient)
+	}
+	if maxClients > 0 && len(r.Connections) >= maxClients {
+		r.Unlock()
+		return false
+	}
+	r.Connections[wsc.ID()] = wsc
+	r.Unlock()
+	return true
+}
+
+// UnregisterClient removes a disconnected client and closes it outside the registry lock.
+func (r *DefaultClientRegistry) UnregisterClient(wsc IWSClient) {
+	if wsc == nil {
+		return
+	}
+
+	r.Lock()
+	conn, ok := r.Connections[wsc.ID()]
+	if ok && conn == wsc {
 		delete(r.Connections, wsc.ID())
+	} else {
+		conn = nil
+	}
+	r.Unlock()
+
+	if conn != nil {
 		_ = conn.Close()
 	}
-	r.Unlock()
 }
 
-// ConnectedClients Get number of current connected clients
+// ConnectedClients returns the number of currently connected clients.
 func (r *DefaultClientRegistry) ConnectedClients() int {
-	r.Lock()
-	defer r.Unlock()
-	return len(r.Connections)
+	r.RLock()
+	n := len(r.Connections)
+	r.RUnlock()
+	return n
 }
 
-// Client returns Web-socket client by ID
+// Client returns a WebSocket client by ID, or nil if not found.
 func (r *DefaultClientRegistry) Client(id string) IWSClient {
-	r.Lock()
-	defer r.Unlock()
-	if conn, ok := r.Connections[id]; ok {
-		return conn
-	} else {
-		return nil
-	}
+	r.RLock()
+	conn := r.Connections[id]
+	r.RUnlock()
+	return conn
 }
 
-// Broadcast send message to all clients
+// Broadcast queues a message to all connected clients without holding the registry lock during sends.
 func (r *DefaultClientRegistry) Broadcast(msg []byte) {
-	r.Lock()
+	r.RLock()
+	clients := make([]IWSClient, 0, len(r.Connections))
 	for _, c := range r.Connections {
+		clients = append(clients, c)
+	}
+	r.RUnlock()
+
+	for _, c := range clients {
 		_ = c.SendRaw(msg)
 	}
-	r.Unlock()
 }

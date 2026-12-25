@@ -43,7 +43,7 @@ func main() {
 	webServer.AddWebSocketEndpoints(airplane_config.NewAirplanesSocketEndPoint())
 
 	// Add HTML Templates endpoint
-	webServer.WithHtmlTemplates("examples/web_socket_server/templates/**")
+	webServer.WithHtmlTemplates("examples/web_socket_server/templates/*.html")
 	webServer.AddRESTEndpoints(www.NewListOfHtmlEndPoints()...)
 
 	port := 8080

@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Guidance for AI coding assistants (Claude Code, Gemini, Cursor, etc.) working in this
-repository. Read this before making changes.
+repository or consuming it from another service. Read this before making changes.
 
 ## What this library is
 
@@ -10,30 +10,33 @@ web server. It is the networking layer of the `go-yaaf` ecosystem and is consume
 dependency by other services — it is **a library, not an application** (the runnable code
 under `examples/` is illustrative only).
 
-Module path: `github.com/go-yaaf/yaaf-common-net` (Go 1.24).
+Module path: `github.com/go-yaaf/yaaf-common-net` (Go `1.25.8`).
 
 Core capabilities:
-- **REST server** built on `gin-gonic/gin` with a fluent builder API, group middleware,
-  API-key + JWT auth, role guards, CORS, reverse proxy, and static/SPA fallback serving.
+- **REST server** built on `gin-gonic/gin` with a fluent builder API, auth/RBAC/OAuth 2.0
+  middleware, custom ACL validators, CORS, reverse proxy, `http.Handler`/agent mounting,
+  static/SPA fallback serving, HTML templates, and graceful `Shutdown`.
 - **WebSocket server** with per-group client registries, broadcast, op-code message
-  routing, and pluggable JSON decoding.
-- **Utilities**: JWT token + API-key crypto, IP geolocation (IP2Location), reverse DNS,
-  and well-known port lookups.
+  routing, and strict `Origin` allowlisting.
+- **Utilities**: JWT token + API-key/credentials crypto, IP geolocation (IP2Location
+  single + bulk with fallback), reverse DNS, and well-known port lookups.
 
 ## Package layout
 
 | Path | Purpose |
 |------|---------|
-| `web/` | REST + WebSocket server. Entry point: `web.NewWebServer()` in `server.go`. |
-| `web/base_endpoint.go` | `BaseEndPoint` — embed it in your endpoints for param/token helpers. |
-| `web/base_def.go` | `RestEntry` / `RestEndpoint` types. |
-| `web/web_socket_*.go` | WebSocket listener, client, registry, message types. |
-| `utils/token_utils.go` | JWT create/parse + API-key encrypt/decrypt (`TokenUtils()` singleton). |
-| `utils/ip-utils.go` | IP geolocation (`IPUtils(apiKey)`), bulk lookup, reverse DNS. |
+| `web/server.go` | REST + WebSocket server (`web.NewWebServer()`), auth/CORS/recovery middleware, static/proxy/agent mounting. |
+| `web/base_endpoint.go` | `BaseEndPoint` (param/token helpers), `TokenFromRequest(c)`, skip constants (`UNKNOWN`, `APIKEY`, `SKIP_TOKEN`, `TOKEN`). |
+| `web/base_def.go` | `RestEntry`, `RestEndpoint`, and `joinRoutePath` (prevents double slashes in route IDs). |
+| `web/messages.go` | Generic JSON request/response envelopes (`ActionResponse`, `EntityResponse`, `EntitiesResponse`, `BaseRestResponse`). |
+| `web/web_socket_*.go` | WebSocket listener, client, registry, message header/decoder types, and `SetAllowedWSOrigins`. |
+| `utils/token_utils.go` | JWT create/parse (with OAuth `ClientId`/`Scope`), AES-GCM API-key and credentials crypto, opt-in legacy AES-CTR fallback. |
+| `utils/ip-utils.go` | IP geolocation (`IPUtils(apiKey)`), bulk lookup with single-lookup fallback, reverse DNS, known DNS helpers. |
 | `utils/port-utils.go` | Well-known port name/description lookup (`PortUtils()` singleton). |
-| `model/` | Shared data types: `TokenData`, `IPGeoAddress`, `IPGeoPoint`. |
-| `test/` | `testify`-based unit tests (package `test`). |
-| `examples/` | Standalone example servers — reference only, not part of the library API. |
+| `model/` | Shared data types: `TokenData` (includes `ClientId`, `Scope`), `IPGeoAddress`, `IPGeoPoint`. |
+| `test/` | `testify`-based tests (`server_test.go`, `examples_test.go`, `token_utils_test.go`, `general_test.go`). |
+| `utils/ip_utils_test.go` | Unit tests for IP geolocation and bulk fallback behavior. |
+| `examples/` | Standalone example servers (`rest_server`, `web_socket_server`) — reference only, not part of the public API surface. |
 
 ## Key dependencies (do not casually bump)
 
@@ -41,43 +44,96 @@ Core capabilities:
 - `github.com/go-yaaf/yaaf-common` — sibling library: `logger`, `entity` (e.g.
   `entity.Now()`, `entity.Timestamp`), `utils/collections`. Prefer these over
   reinventing helpers.
-- `github.com/golang-jwt/jwt/v5` — **PINNED to v5.2.2**. `go.mod` explicitly warns not to
-  upgrade (later versions have breaking changes). Do not change this version.
+- `github.com/golang-jwt/jwt/v5` — currently `v5.4.0` in `go.mod`. Verify `exp` claim
+  parsing/expiration behavior whenever upgrading.
 - `github.com/gorilla/websocket`, `github.com/google/uuid`,
   `github.com/ip2location/ip2location-io-go`.
 
 ## Conventions in this codebase
 
-- **Singletons via `sync.Once`**: `TokenUtils()`, `PortUtils()` return process-wide
-  singletons. `NewWebServer()` sets a package-level `serverInst` that middleware reads —
-  the server is effectively a singleton too. Be aware of this shared/global state.
+- **Instance-scoped server middlewares**: `Server` middleware builders (`corsMiddleware`,
+  `apiVersion`, `apiKeyValidator`, `tokenValidator`) are methods on `(s *Server)` so
+  multiple `web.Server` instances operate independently (important for tests). `NewWebServer()`
+  still assigns `serverInst` for backward compatibility, while `TokenUtils()` and
+  `PortUtils()` remain `sync.Once` singletons.
+- **Middleware registration order (critical in Gin)**:
+  - Global non-auth middlewares (`corsMiddleware`, `gin.CustomRecovery(customRecovery)`,
+    `apiVersion`) attach via `engine.Use(...)` inside `NewWebServer()`.
+  - Route-group middlewares (`disableCache`, `s.apiKeyValidator()`, `s.tokenValidator()`)
+    MUST be attached via `group.Use(...)` **before** calling `group.Handle(...)` /
+    `group.Any(...)` (as done in `AddRESTEndpoints`, `AddAgentEndpoint`, `AddHandler`).
+  - Do NOT register `group.OPTIONS("/", ...)` per endpoint group — Gin panics if two
+    endpoints both resolve to `"/"` or `""`.
+- **Route IDs**: `RestEntry.ID(base)` uses `joinRoutePath(base, b.Path)` so root groups
+  (`"/"` or `""`) never produce double slashes (`//oauth/authorize`).
 - **Fluent builders**: `Server` methods (`WithAppName`, `WithSecrets`, `WithAPIVersion`,
-  `WithReverseProxy`, `AddRESTEndpoints`, …) return `*Server` for chaining.
+  `WithLegacyCTRFallback`, `WithApiKeyValidator`, `WithOAuthValidator`, `WithSkipPath`,
+  `WithPathPrefixStrip`, `WithAllowedOrigins`, `WithTimeouts`, `WithMaxBodyBytes`,
+  `WithTrustedProxies`, `WithSecurityHeaders`, `WithHeader`, `WithMiddleware`,
+  `WithReverseProxy`, `WithHtmlTemplates`, `AddRESTEndpoints`, `AddAgentEndpoint`,
+  `AddHandler`, `AddAuthenticatedWebSocketEndpoints`, …) return `*Server` for chaining.
+- **Accessors & lifecycle**: `Engine() *gin.Engine`, `Handler() http.Handler`,
+  `Start(port int) error`, and `Shutdown(ctx context.Context) error`.
 - **Endpoints**: implement `web.RestEndpoint` (`Path()` + `RestEntries()`) and embed
   `web.BaseEndPoint` to inherit param parsing (`GetParamAsInt`, `GetParamAsEnum`,
   `GetParamAsTimestamp`, …) and `GetTokenData(c)`.
+- **Auth model**:
+  - `web.TokenFromRequest(c)` reads `X-ACCESS-TOKEN`, then `Authorization: Bearer <token>`,
+    then `?token=`.
+  - Skip bit-flags: `UNKNOWN = 0` (require both), `APIKEY = 1` (skip API key),
+    `SKIP_TOKEN = 2` (skip token only), `TOKEN = 3` (skip both: `APIKEY | SKIP_TOKEN`).
+  - `getEntrySkipFlag` ORs the matched entry's `Skip` flag with matching `skipList` (exact)
+    and `skipPrefixes` (`WithSkipPath`) flags across both raw and stripped paths.
+  - `WithPathPrefixStrip("/v1/")` strips the prefix before ACL validation and skip-prefix
+    matching.
+  - `WithApiKeyValidator(fn)` replaces the default `s.appName == appName` check when set.
+  - `WithOAuthValidator(fn)` validates signed JWTs carrying a non-empty `ClientId` instead
+    of requiring `X-API-KEY`.
+  - `RestEntry.Role` is a bitmask matched against `TokenData.SubjectRole`.
+  - First-party tokens (`ClientId == ""`) with `ExpiresIn > 0` are re-issued with a fresh
+    30-min expiry in `X-ACCESS-TOKEN`; OAuth tokens (`ClientId != ""`) are **not** renewed.
 - **WebSocket endpoints**: implement `web.IWSEndpointConfig` (`Group()`, `Path()`,
-  `WSEntries()`); route messages by integer `OpCode`; register message factories with
-  `web.AddMessageFactory`.
-- **Auth model**: middleware validates `X-API-KEY` (app identity) and `X-ACCESS-TOKEN`
-  (JWT). `RestEntry.Skip` bit-flags bypass checks (`APIKEY=1`, `TOKEN=3`); `RestEntry.Role`
-  is a bitmask matched against `TokenData.SubjectRole`. The token is re-issued with a
-  fresh 30-min expiry on every authenticated response.
+  `WSEntries()`); embed `web.WSMessageHeader` in message structs; `NewListener` keys
+  handlers by `OpCode` and auto-registers factories with `web.AddMessageFactory`; reply
+  with `c.Send(m)` / `c.SendRaw(...)`. All writes are serialized through each client's
+  `writePump`, and `Shutdown(ctx)` stops registries and closes clients cleanly.
 - Region-style `// region ... // endregion` comment blocks group related code — keep them.
 - Doc comments start with the identifier name (standard Go style). Match the surrounding
   comment density and naming when editing.
 
+## Using `yaaf-common-net` in a consuming service
+
+```go
+srv := web.NewWebServer().
+	WithAPIVersion(version).
+	WithSecrets(apiSecret, jwtSecret). // both >= 32 bytes
+	WithPathPrefixStrip("/v1/").
+	WithSkipPath("/", web.TOKEN).
+	WithSkipPath("/oauth/", web.TOKEN).
+	WithSkipPath("/user/authorize", web.SKIP_TOKEN).
+	WithAllowedOrigins("https://app.example.com").
+	WithApiKeyValidator(aclCache.ValidateApiKeyPermissions).
+	WithOAuthValidator(func(td *model.TokenData, restPath, method string) error {
+		return aclCache.ValidateOAuthToken(td.ClientId, td.Scope, restPath, method)
+	}).
+	AddRESTEndpoints(endpoints...).
+	AddAgentEndpoint("support", agentHandler).
+	AddStaticEndpoint("/doc", "./doc")
+
+// In tests, call srv.Handler().ServeHTTP(httptest.NewRecorder(), req).
+```
+
 ## Build / test / verify
 
 ```bash
-go build ./...        # compile everything
-go vet ./...          # static checks
-go test ./test/...    # unit tests (token/crypto tests run offline)
-gofmt -l .            # must print nothing; format before committing
+gofmt -l .             # must print nothing; format before committing
+go build ./...         # compile library, tests, and examples
+go vet ./...           # static checks across the whole repo
+go test -race -count=1 ./... # run all tests with race detector (both ./test and ./utils)
 ```
 
-Always run `go build ./...` and `go test ./test/...` after changes. There is a GitHub
-Actions build workflow (`.github/workflows/build.yml`) — keep it green.
+Always run `go build ./...`, `go vet ./...`, and `go test -count=1 ./...` after changes.
+There is a GitHub Actions workflow (`.github/workflows/build.yml`) — keep it green.
 
 ## Security-sensitive areas — handle with care
 
@@ -85,19 +141,23 @@ This library is on the auth/crypto path. When touching these files, prefer secur
 behavior and never reintroduce hardcoded credentials:
 
 - **`utils/token_utils.go`** — JWT signing key and AES key are **empty by default** and
-  MUST be supplied by the app via `TokenUtils().WithSecrets(apiSecret, signingKey)` (both
-  ≥ 32 chars). The library **fails closed** (`ensureKeys()` panics) if they are unset. Do
-  not add fallback/default secrets. JWT parsing pins the algorithm to HS256; API-key crypto
-  uses authenticated **AES-GCM**. Changing the crypto format invalidates previously issued
-  API keys.
+  MUST be supplied via `TokenUtils().WithSecrets(apiSecret, signingKey)` (both ≥ 32 chars).
+  The library **fails closed** (`ensureKeys()` panics) if they are unset. Do not add
+  fallback/default secrets. JWT parsing pins the algorithm to HS256; `encrypt` always uses
+  authenticated **AES-GCM**. Legacy unauthenticated AES-CTR decryption is strictly opt-in
+  via `WithLegacyCTRFallback(true)` and defaults to `false`.
 - **`utils/ip-utils.go`** — the IP2Location API key must be passed by the caller
   (`IPUtils(apiKey)`); lookups return an error when it is empty. Do **not** hardcode a key.
 - **`web/web_socket_listener.go`** — WebSocket `CheckOrigin` allows same-host and
   no-Origin (non-browser) clients only; additional origins must be allowlisted via
   `web.SetAllowedWSOrigins(...)`. Do not revert to "allow all origins".
-- **`web/server.go`** — CORS does **not** default `Access-Control-Allow-Origin` to `*`
-  (credentials/token headers are exposed). Allowed origins are reflected explicitly or set
-  via `Server.WithHeader`. `customRecovery` must not echo panic details to the response.
+- **`web/server.go`** —
+  - CORS never defaults `Access-Control-Allow-Origin` to `*` (credential/token headers are
+    exposed). Allowed origins are reflected explicitly via `WithAllowedOrigins` (defaulting
+    to `localhost:4200` and `localhost:3000` when empty) or set via `WithHeader`.
+  - `WithSkipPath("/", ...)` / `WithSkipPath("", ...)` matches **only** exact `"/"` / `""`
+    via `matchSkipPrefix`; never regress to `strings.HasPrefix(path, "/")`.
+  - `customRecovery` must not echo panic details to the response.
 - **`web/base_endpoint.go`** — `ResolveRemoteIp` reads `X-Forwarded-For`, which is
   client-spoofable; do not use it for security decisions without a trusted proxy chain.
 
@@ -106,8 +166,9 @@ summary so a human can review it.
 
 ## Things to avoid
 
-- Introducing new global mutable state beyond the existing singleton pattern.
-- Bumping `golang-jwt/jwt/v5` off v5.2.2.
+- Introducing new global mutable state beyond the existing singleton pattern (and keep
+  tests resetting global `TokenUtils` flags like `WithLegacyCTRFallback(false)` via `defer`).
 - Adding hardcoded secrets, API keys, or credentials anywhere (including tests/examples —
-  use obvious placeholders like the existing `"put your secret string..."`).
+  use obvious placeholders like `"put your secret string..."`).
+- Calling `group.Use(...)` after `group.Handle(...)` in Gin.
 - Treating `examples/` as part of the public API surface.

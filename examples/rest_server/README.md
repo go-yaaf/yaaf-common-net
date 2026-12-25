@@ -5,7 +5,7 @@ This example demonstrate how to configure and run REST server using the **yaaf-c
 ## Use Case
 This example demonstrates a web server exposing 2 groups of REST endpoints:
 * Group 1: hero - exposing the following endpoints:
-  * ```/v1/hero//heroes``` endpoint with several REST methods (GET | POST | PUT | PATCH | DELETE) to manage Heroes
+  * ```/v1/hero/heroes``` endpoint with several REST methods (GET | POST | PUT | PATCH | DELETE) to manage Heroes
   * ```/v1/hero/villains``` endpoint with several REST methods (GET | POST | PUT | PATCH | DELETE) to manage Villains
 * Group 2: sample - exposing the following endpoints:
     * ```/v1/sample/accounts``` endpoint with several REST methods (GET | POST | PUT | PATCH | DELETE) to manage accounts
@@ -17,7 +17,7 @@ In this example, we will configure REST server in the ```main.go``` file using t
 	// Create the new instance of the Web server
 	webServer := web.NewWebServer()
 
-	// Set API Version ton inject in the X-API-VERSION header (usually it will be provided by the configuration)
+	// Set API Version to inject in the X-API-VERSION header (usually it will be provided by the configuration)
 	webServer.WithAPIVersion("1.0.1")
 
 	// Set encryption secrets

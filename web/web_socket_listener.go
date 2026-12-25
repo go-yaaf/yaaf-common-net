@@ -1,30 +1,36 @@
 package web
 
 import (
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/go-yaaf/yaaf-common/logger"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
-// allowedWSOrigins is the explicit allowlist of browser Origins permitted to open
-// a web-socket connection. When empty, only same-host and non-browser (no Origin
-// header) connections are accepted. Use SetAllowedWSOrigins to configure it.
-var allowedWSOrigins []string
+const defaultMaxWSClients = 10000
 
-// SetAllowedWSOrigins configures the web-socket Origin allowlist (exact matches,
-// e.g. "https://app.example.com"). This prevents Cross-Site WebSocket Hijacking,
-// which the previous "always allow" policy exposed.
+// allowedWSOrigins is the explicit allowlist of browser Origins permitted to open
+// a WebSocket connection. When empty, only same-host and non-browser (no Origin
+// header) connections are accepted. Use SetAllowedWSOrigins to configure it.
+var (
+	allowedWSOriginsMu sync.RWMutex
+	allowedWSOrigins   []string
+)
+
+// SetAllowedWSOrigins configures the WebSocket Origin allowlist (exact matches,
+// e.g. "https://app.example.com"). This prevents Cross-Site WebSocket Hijacking.
 func SetAllowedWSOrigins(origins ...string) {
-	allowedWSOrigins = origins
+	allowedWSOriginsMu.Lock()
+	allowedWSOrigins = append([]string(nil), origins...)
+	allowedWSOriginsMu.Unlock()
 }
 
-// checkWSOrigin enforces the web-socket Origin policy.
+// checkWSOrigin enforces the WebSocket Origin policy.
 func checkWSOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 
@@ -44,6 +50,8 @@ func checkWSOrigin(r *http.Request) bool {
 	}
 
 	// Otherwise the Origin must be explicitly allowlisted.
+	allowedWSOriginsMu.RLock()
+	defer allowedWSOriginsMu.RUnlock()
 	for _, allowed := range allowedWSOrigins {
 		if strings.EqualFold(origin, allowed) {
 			return true
@@ -53,89 +61,77 @@ func checkWSOrigin(r *http.Request) bool {
 }
 
 var upgrader = websocket.Upgrader{
-	ReadBufferSize:    1024,
-	WriteBufferSize:   1024,
+	ReadBufferSize:    4096,
+	WriteBufferSize:   4096,
 	EnableCompression: true,
 	CheckOrigin:       checkWSOrigin,
 }
 
-// WSListener is a wrapper for web socket listener
+// WSListener accepts HTTP upgrade requests and creates WSClient instances backed by a registry.
 type WSListener struct {
 	registry IWSClientRegistry
 	decoder  IMessageDecoder
 	handlers map[int]WSEntry
 }
 
-// NewListener factory method
-func NewListener(registry IWSClientRegistry, cfg IWSEndpointConfig) (wsh *WSListener) {
-	wsh = &WSListener{
+// NewListener creates a WSListener and indexes endpoint handlers by OpCode.
+func NewListener(registry IWSClientRegistry, cfg IWSEndpointConfig) *WSListener {
+	entries := cfg.WSEntries()
+	wsh := &WSListener{
 		registry: registry,
-		handlers: make(map[int]WSEntry, len(cfg.WSEntries())),
+		decoder:  NewJsonDecoder(),
+		handlers: make(map[int]WSEntry, len(entries)),
 	}
 
-	// Set message decoder
-	wsh.decoder = NewJsonDecoder()
-
-	for k, handlerEntry := range cfg.WSEntries() {
-		wsh.handlers[k] = handlerEntry
+	for _, handlerEntry := range entries {
+		wsh.handlers[handlerEntry.OpCode] = handlerEntry
+		if handlerEntry.Message != nil {
+			AddMessageFactory(handlerEntry.OpCode, handlerEntry.Message)
+		}
 	}
-	return
+	return wsh
 }
 
-// ListenForWSConnections Listen for web socket connections
+// ListenForWSConnections upgrades incoming HTTP requests to WebSocket connections and registers them.
 func (h *WSListener) ListenForWSConnections(w http.ResponseWriter, r *http.Request) {
-
-	connectedClients := h.registry.ConnectedClients()
-	maxConnectedClients := 10000
-
-	if connectedClients == maxConnectedClients {
+	if h.registry.ConnectedClients() >= defaultMaxWSClients {
 		http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 		return
 	}
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		logger.Error("error upgrading connection from %s to Web Socket: %s", r.RemoteAddr, err.Error())
+		logger.Error("error upgrading connection from %s to WebSocket: %s", r.RemoteAddr, err.Error())
 		return
 	}
 
-	// Fetch value of request's ctx for "client_id" key/value pair.
-	// if found, will be used as client connection id. otherwise, generated id will be used.
 	clientId := uuid.New().String()
-	qParams := make(map[string]string)
-
-	// Get client id from context
-	if r.Context().Value("clientId") != nil {
-		clientId = r.Context().Value("clientId").(string)
+	if val, ok := r.Context().Value("clientId").(string); ok && val != "" {
+		clientId = val
 	}
 
-	// Get extra query params from context
-	if r.Context().Value("params") != nil {
-		qParams = r.Context().Value("params").(map[string]string)
-	}
-
-	// Get query params
-	for k, v := range r.URL.Query() {
-		qParams[k] = v[0]
-	}
-
-	// Inject HTTP headers to the params
-	for k, v := range r.Header {
-		qParams[k] = fmt.Sprintf("%v", v)
-	}
-
-	//conn.EnableWriteCompression(true)
 	conn.EnableWriteCompression(false)
 
-	tcpConn := conn.NetConn().(*net.TCPConn)
-	_ = tcpConn.SetLinger(0)
-	_ = tcpConn.SetNoDelay(true)
-	_ = tcpConn.SetWriteBuffer(1048576)
-	_ = tcpConn.SetReadBuffer(1048576)
+	if tcpConn, ok := conn.NetConn().(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
+	}
 
-	wsClient := NewWsClient(clientId, conn, h.onDisconnected)
-	h.registry.RegisterClient(wsClient)
-	return
+	wsClient := NewWsClientWithConfig(WSClientConfig{
+		Id:           clientId,
+		WsConn:       conn,
+		Handlers:     h.handlers,
+		OnDisconnect: h.onDisconnected,
+		Decoder:      h.decoder,
+	})
+
+	if reg, ok := h.registry.(*DefaultClientRegistry); ok {
+		if !reg.TryRegisterClient(wsClient, defaultMaxWSClients) {
+			_ = wsClient.Close()
+			return
+		}
+	} else {
+		h.registry.RegisterClient(wsClient)
+	}
 }
 
 func (h *WSListener) onDisconnected(ws IWSClient) {

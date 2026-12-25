@@ -20,8 +20,12 @@ import (
 // application via TokenUtils().WithSecrets(...). They are intentionally empty by
 // default so the library fails closed instead of running on shared, source-visible
 // secrets that would allow anyone to forge tokens and API keys.
-var tokenSecret = []byte{}
-var signingKy = []byte{}
+var (
+	tokenConfigMu     sync.RWMutex
+	tokenSecret       = []byte{}
+	signingKy         = []byte{}
+	legacyCTRFallback = false
+)
 
 // TokenUtilsStruct is a structure for token utilities
 type TokenUtilsStruct struct {
@@ -44,12 +48,23 @@ func (t *TokenUtilsStruct) WithSecrets(apiSecret, signingKey string) *TokenUtils
 	if len(apiSecret) < 32 {
 		panic(errors.New("api secret too short"))
 	}
-	tokenSecret = []byte(apiSecret[:32])
-
 	if len(signingKey) < 32 {
 		panic(errors.New("signing key too short"))
 	}
+
+	tokenConfigMu.Lock()
+	tokenSecret = []byte(apiSecret[:32])
 	signingKy = []byte(signingKey[:32])
+	tokenConfigMu.Unlock()
+	return t
+}
+
+// WithLegacyCTRFallback toggles opt-in fallback to legacy unauthenticated AES-CTR
+// decryption when AES-GCM decryption fails. It defaults to false (strict AES-GCM).
+func (t *TokenUtilsStruct) WithLegacyCTRFallback(enabled bool) *TokenUtilsStruct {
+	tokenConfigMu.Lock()
+	legacyCTRFallback = enabled
+	tokenConfigMu.Unlock()
 	return t
 }
 
@@ -63,7 +78,7 @@ type TokenClaims struct {
 
 // CreateToken build JWT token from Token Data structure
 func (t *TokenUtilsStruct) CreateToken(td *TokenData) (string, error) {
-	t.ensureKeys()
+	_, signKey, _ := t.snapshotKeys()
 
 	claims := TokenClaims{}
 	claims.AccountId = td.AccountId
@@ -72,6 +87,8 @@ func (t *TokenUtilsStruct) CreateToken(td *TokenData) (string, error) {
 	claims.SubjectRole = td.SubjectRole
 	claims.Status = td.Status
 	claims.ExpiresIn = td.ExpiresIn
+	claims.ClientId = td.ClientId
+	claims.Scope = td.Scope
 	claims.Subject = td.SubjectId
 
 	// Bind the registered "exp" claim to the caller-supplied expiration so the JWT
@@ -82,12 +99,12 @@ func (t *TokenUtilsStruct) CreateToken(td *TokenData) (string, error) {
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString(signingKy)
+	return token.SignedString(signKey)
 }
 
 // ParseToken rebuild Token Data structure from JWT token
 func (t *TokenUtilsStruct) ParseToken(tokenString string) (*TokenData, error) {
-	t.ensureKeys()
+	_, signKey, _ := t.snapshotKeys()
 
 	// Parse the token, pinning the accepted signing algorithm to HS256 to prevent
 	// algorithm-substitution attacks (e.g. "none" or an asymmetric alg).
@@ -95,7 +112,7 @@ func (t *TokenUtilsStruct) ParseToken(tokenString string) (*TokenData, error) {
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
-		return signingKy, nil
+		return signKey, nil
 	}, jwt.WithValidMethods([]string{"HS256"}))
 
 	if err != nil {
@@ -111,6 +128,8 @@ func (t *TokenUtilsStruct) ParseToken(tokenString string) (*TokenData, error) {
 			SubjectRole: claims.SubjectRole,
 			Status:      claims.Status,
 			ExpiresIn:   claims.ExpiresIn,
+			ClientId:    claims.ClientId,
+			Scope:       claims.Scope,
 		}, nil
 	} else {
 		return nil, fmt.Errorf("invalid token")
@@ -123,23 +142,42 @@ func (t *TokenUtilsStruct) ParseToken(tokenString string) (*TokenData, error) {
 
 // CreateApiKey generate API Key from application name
 func (t *TokenUtilsStruct) CreateApiKey(appName string) (string, error) {
-	t.ensureKeys()
-	return encrypt(appName)
+	secretKey, _, _ := t.snapshotKeys()
+	return encrypt(secretKey, appName)
 }
 
 // ParseApiKey extract application name from API key
 func (t *TokenUtilsStruct) ParseApiKey(apiKey string) (string, error) {
-	t.ensureKeys()
-	return decrypt(apiKey)
+	secretKey, _, fallback := t.snapshotKeys()
+	return decrypt(secretKey, apiKey, fallback)
 }
 
-func (t *TokenUtilsStruct) ensureKeys() {
-	if len(tokenSecret) < 32 {
+// CreateCredentials encrypts a credentials JSON string
+func (t *TokenUtilsStruct) CreateCredentials(credJson string) (string, error) {
+	secretKey, _, _ := t.snapshotKeys()
+	return encrypt(secretKey, credJson)
+}
+
+// ParseCredentials decrypts an encrypted credentials string into JSON
+func (t *TokenUtilsStruct) ParseCredentials(credKey string) (string, error) {
+	secretKey, _, fallback := t.snapshotKeys()
+	return decrypt(secretKey, credKey, fallback)
+}
+
+func (t *TokenUtilsStruct) snapshotKeys() (secretKey, signKey []byte, ctrFallback bool) {
+	tokenConfigMu.RLock()
+	secretKey = append([]byte(nil), tokenSecret...)
+	signKey = append([]byte(nil), signingKy...)
+	ctrFallback = legacyCTRFallback
+	tokenConfigMu.RUnlock()
+
+	if len(secretKey) < 32 {
 		panic(errors.New("encryption secret is not set, please use WithSecrets to set it"))
 	}
-	if len(signingKy) < 32 {
+	if len(signKey) < 32 {
 		panic(errors.New("encryption signing key is not set, please use WithSecrets to set it"))
 	}
+	return secretKey, signKey, ctrFallback
 }
 
 // endregion
@@ -150,9 +188,9 @@ func (t *TokenUtilsStruct) ensureKeys() {
 // The random nonce is prepended to the ciphertext. GCM provides both
 // confidentiality and integrity, so tampered/forged ciphertext is rejected on
 // decrypt (unlike the previous unauthenticated CTR mode).
-func encrypt(value string) (string, error) {
+func encrypt(key []byte, value string) (string, error) {
 
-	block, err := aes.NewCipher(tokenSecret)
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
 	}
@@ -171,14 +209,16 @@ func encrypt(value string) (string, error) {
 	return hex.EncodeToString(cipherText), nil
 }
 
-// decrypt hex string using authenticated AES-GCM
-func decrypt(value string) (string, error) {
+// decrypt hex string using authenticated AES-GCM.
+// When ctrFallback is true, falls back to legacy AES-CTR decryption if
+// AES-GCM length check or authentication fails.
+func decrypt(key []byte, value string, ctrFallback bool) (string, error) {
 	cipherTextBytes, err := hex.DecodeString(value)
 	if err != nil {
 		return "", err
 	}
 
-	block, err := aes.NewCipher(tokenSecret)
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
 	}
@@ -189,17 +229,37 @@ func decrypt(value string) (string, error) {
 	}
 
 	nonceSize := gcm.NonceSize()
-	if len(cipherTextBytes) < nonceSize {
+	if len(cipherTextBytes) >= nonceSize {
+		nonce, cipherText := cipherTextBytes[:nonceSize], cipherTextBytes[nonceSize:]
+		if plain, gcmErr := gcm.Open(nil, nonce, cipherText, nil); gcmErr == nil {
+			return string(plain), nil
+		} else {
+			err = gcmErr
+		}
+	} else {
+		err = fmt.Errorf("cipher text too short")
+	}
+
+	if ctrFallback {
+		if plain, ctrErr := decryptCTR(block, cipherTextBytes); ctrErr == nil {
+			return plain, nil
+		}
+	}
+
+	return "", err
+}
+
+// decryptCTR decrypts legacy unauthenticated AES-CTR ciphertext with a 16-byte IV prefix.
+func decryptCTR(block cipher.Block, cipherTextBytes []byte) (string, error) {
+	if len(cipherTextBytes) < aes.BlockSize {
 		return "", fmt.Errorf("cipher text too short")
 	}
 
-	nonce, cipherText := cipherTextBytes[:nonceSize], cipherTextBytes[nonceSize:]
-	plain, err := gcm.Open(nil, nonce, cipherText, nil)
-	if err != nil {
-		return "", err
-	}
-
-	return string(plain), nil
+	buf := make([]byte, len(cipherTextBytes)-aes.BlockSize)
+	iv := cipherTextBytes[:aes.BlockSize]
+	stream := cipher.NewCTR(block, iv)
+	stream.XORKeyStream(buf, cipherTextBytes[aes.BlockSize:])
+	return string(buf), nil
 }
 
 // endregion

@@ -3,12 +3,12 @@ package model
 type Role = int
 
 type role struct {
-	UNDEFINED  Role `Undefined [0]`
-	SALES      Role `Sales [1]`
-	OPERATIONS Role `Operations [2]`
-	SUPPORT    Role `Support [4]`
-	FINANCE    Role `Finance [8]`
-	MANAGEMENT Role `Management [16]`
+	UNDEFINED  Role // Undefined [0]
+	SALES      Role // Sales [1]
+	OPERATIONS Role // Operations [2]
+	SUPPORT    Role // Support [4]
+	FINANCE    Role // Finance [8]
+	MANAGEMENT Role // Management [16]
 	IsValid    func(int) bool
 	String     func(int) string
 }

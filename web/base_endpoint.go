@@ -17,21 +17,45 @@ import (
 )
 
 const (
-	UNKNOWN int = 0
-	APIKEY  int = 1
-	TOKEN   int = 3
+	UNKNOWN    int = 0 // Validate both API key and access token
+	APIKEY     int = 1 // Skip API key validation
+	SKIP_TOKEN int = 2 // Skip access token validation only (still validates API key)
+	TOKEN      int = 3 // Skip both API key and access token validation (APIKEY | SKIP_TOKEN)
+
+	tokenContextKey = "__yaaf_token_data"
 )
 
 // BaseEndPoint is a base structure for all REST endpoints
 type BaseEndPoint struct{}
 
-// GetTokenData extract security token data from Authorization header
+// TokenFromRequest returns the access token from the X-ACCESS-TOKEN header,
+// Authorization Bearer header, or token query parameter.
+func TokenFromRequest(c *gin.Context) string {
+	if token := c.GetHeader("X-ACCESS-TOKEN"); len(token) > 0 {
+		return token
+	}
+	if token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer "); ok {
+		return token
+	}
+	token, _ := c.GetQuery("token")
+	return token
+}
+
+// GetTokenData extract security token data from the request, reusing any token already parsed by middleware
 func (b *BaseEndPoint) GetTokenData(c *gin.Context) *TokenData {
-	token := c.GetHeader("X-ACCESS-TOKEN")
+	if val, exists := c.Get(tokenContextKey); exists {
+		if td, ok := val.(*TokenData); ok {
+			return td
+		}
+	}
+	token := TokenFromRequest(c)
+	if len(token) == 0 {
+		return nil
+	}
 	if td, err := utils.TokenUtils().ParseToken(token); err != nil {
-		//_ = c.AbortWithError(http.StatusForbidden, fmt.Errorf("invalid access token"))
 		return nil
 	} else {
+		c.Set(tokenContextKey, td)
 		return td
 	}
 }
@@ -109,7 +133,7 @@ func (b *BaseEndPoint) GetParamAsFloat(c *gin.Context, paramName string, default
 		return defaultValue
 	}
 
-	if res, err := strconv.ParseFloat(param, 32); err != nil {
+	if res, err := strconv.ParseFloat(param, 64); err != nil {
 		return defaultValue
 	} else {
 		return res
@@ -230,7 +254,7 @@ func (b *BaseEndPoint) GetParamAsTimestamp(c *gin.Context, paramName string, def
 	} else {
 		return relativeToAbsoluteTime(entity.Timestamp(defaultValue))
 	}
-	if res, err := strconv.Atoi(param); err != nil {
+	if res, err := strconv.ParseInt(param, 10, 64); err != nil {
 		return relativeToAbsoluteTime(entity.Timestamp(defaultValue))
 	} else {
 		// convert relative to absolute time
@@ -240,17 +264,29 @@ func (b *BaseEndPoint) GetParamAsTimestamp(c *gin.Context, paramName string, def
 
 // Get enum int value from enum name
 func getEnumValueFromName(enum any, name string) (result int, err error) {
+	if enum == nil {
+		return 0, fmt.Errorf("not found")
+	}
 
 	ref := reflect.ValueOf(enum)
+	for ref.Kind() == reflect.Pointer {
+		if ref.IsNil() {
+			return 0, fmt.Errorf("not found")
+		}
+		ref = ref.Elem()
+	}
+	if ref.Kind() != reflect.Struct {
+		return 0, fmt.Errorf("not found")
+	}
 	typ := ref.Type()
 
 	for i := 0; i < ref.NumField(); i++ {
-
-		s := typ.Field(i).Name
-		res := int(ref.Field(i).Int())
-
-		if s == name {
-			return res, nil
+		field := ref.Field(i)
+		if !field.CanInt() {
+			continue
+		}
+		if typ.Field(i).Name == name {
+			return int(field.Int()), nil
 		}
 	}
 
@@ -259,24 +295,30 @@ func getEnumValueFromName(enum any, name string) (result int, err error) {
 
 // Get enum int value from enum name
 func getEnumValuesFromNames(enum any, values []string) []int {
-
-	// Handle any Panic error
-	//defer utils.RecoverAll(func(err any) {
-	//	return
-	//})
-
 	result := make([]int, 0)
+	if enum == nil {
+		return result
+	}
 
 	ref := reflect.ValueOf(enum)
+	for ref.Kind() == reflect.Pointer {
+		if ref.IsNil() {
+			return result
+		}
+		ref = ref.Elem()
+	}
+	if ref.Kind() != reflect.Struct {
+		return result
+	}
 	typ := ref.Type()
 
 	for i := 0; i < ref.NumField(); i++ {
-
-		s := typ.Field(i).Name
-		res := int(ref.Field(i).Int())
-
-		if collections.Include(values, s) {
-			result = append(result, res)
+		field := ref.Field(i)
+		if !field.CanInt() {
+			continue
+		}
+		if collections.Include(values, typ.Field(i).Name) {
+			result = append(result, int(field.Int()))
 		}
 	}
 
