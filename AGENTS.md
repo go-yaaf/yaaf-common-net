@@ -10,7 +10,7 @@ web server. It is the networking layer of the `go-yaaf` ecosystem and is consume
 dependency by other services — it is **a library, not an application** (the runnable code
 under `examples/` is illustrative only).
 
-Module path: `github.com/go-yaaf/yaaf-common-net` (Go `1.25.8`).
+Module path: `github.com/go-yaaf/yaaf-common-net` (Go `1.26.0`, toolchain `go1.26.12`).
 
 Core capabilities:
 - **REST server** built on `gin-gonic/gin` with a fluent builder API, auth/RBAC/OAuth 2.0
@@ -67,7 +67,8 @@ Core capabilities:
 - **Route IDs**: `RestEntry.ID(base)` uses `joinRoutePath(base, b.Path)` so root groups
   (`"/"` or `""`) never produce double slashes (`//oauth/authorize`).
 - **Fluent builders**: `Server` methods (`WithAppName`, `WithSecrets`, `WithAPIVersion`,
-  `WithLegacyCTRFallback`, `WithApiKeyValidator`, `WithOAuthValidator`, `WithSkipPath`,
+  `WithLegacyCTRFallback`, `WithApiKeyValidator`, `WithOAuthValidator`, `WithTokenValidator`,
+  `WithMaxSessionLifetime`, `WithSkipPath`,
   `WithPathPrefixStrip`, `WithAllowedOrigins`, `WithTimeouts`, `WithMaxBodyBytes`,
   `WithTrustedProxies`, `WithSecurityHeaders`, `WithHeader`, `WithMiddleware`,
   `WithReverseProxy`, `WithHtmlTemplates`, `AddRESTEndpoints`, `AddAgentEndpoint`,
@@ -91,7 +92,15 @@ Core capabilities:
     of requiring `X-API-KEY`.
   - `RestEntry.Role` is a bitmask matched against `TokenData.SubjectRole`.
   - First-party tokens (`ClientId == ""`) with `ExpiresIn > 0` are re-issued with a fresh
-    30-min expiry in `X-ACCESS-TOKEN`; OAuth tokens (`ClientId != ""`) are **not** renewed.
+    30-min expiry in `X-ACCESS-TOKEN`, capped at `IssuedAt + WithMaxSessionLifetime` (default
+    24h); OAuth tokens (`ClientId != ""`) are **not** renewed.
+  - `WithTokenValidator(fn)` runs on every authenticated request (status/revocation checks).
+  - Skip matching: paths with `.`/`..` segments never skip; prefixes without a trailing slash
+    match only at a segment boundary; `skipList` is keyed by `"method path"`.
+  - Reverse-proxy routes are authenticated (use `WithSkipPath` for public upstreams) and strip
+    `Authorization`, `X-API-KEY`, `X-ACCESS-TOKEN`, `Cookie`, and `?token=` before forwarding.
+  - Defaults: `ReadTimeout` 60s, request body cap 10 MiB (`WithMaxBodyBytes(0)` disables), no
+    trusted proxies until `WithTrustedProxies`.
 - **WebSocket endpoints**: implement `web.IWSEndpointConfig` (`Group()`, `Path()`,
   `WSEntries()`); embed `web.WSMessageHeader` in message structs; `NewListener` keys
   handlers by `OpCode` and auto-registers factories with `web.AddMessageFactory`; reply
@@ -145,12 +154,16 @@ behavior and never reintroduce hardcoded credentials:
   The library **fails closed** (`ensureKeys()` panics) if they are unset. Do not add
   fallback/default secrets. JWT parsing pins the algorithm to HS256; `encrypt` always uses
   authenticated **AES-GCM**. Legacy unauthenticated AES-CTR decryption is strictly opt-in
-  via `WithLegacyCTRFallback(true)` and defaults to `false`.
+  via `WithLegacyCTRFallback(true)` and defaults to `false`; when enabled the server rejects
+  API keys unless `WithAppName` or `WithApiKeyValidator` is set. Credentials are encrypted with
+  purpose-bound GCM additional data so they cannot be used as API keys.
 - **`utils/ip-utils.go`** — the IP2Location API key must be passed by the caller
   (`IPUtils(apiKey)`); lookups return an error when it is empty. Do **not** hardcode a key.
 - **`web/web_socket_listener.go`** — WebSocket `CheckOrigin` allows same-host and
   no-Origin (non-browser) clients only; additional origins must be allowlisted via
-  `web.SetAllowedWSOrigins(...)`. Do not revert to "allow all origins".
+  `web.SetAllowedWSOrigins(...)`. Do not revert to "allow all origins". Keep
+  `EnableCompression: false` (gorilla's read limit counts compressed bytes), and keep the
+  per-client handler semaphore in `web_socket_client.go`.
 - **`web/server.go`** —
   - CORS never defaults `Access-Control-Allow-Origin` to `*` (credential/token headers are
     exposed). Allowed origins are reflected explicitly via `WithAllowedOrigins` (defaulting

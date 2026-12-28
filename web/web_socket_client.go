@@ -17,6 +17,7 @@ const (
 	wsPingPeriod     = 54 * time.Second // Must be strictly less than wsPongWait
 	wsMaxMessageSize = 1 << 20          // 1 MiB
 	wsSendBufferSize = 256
+	wsMaxHandlers    = 16 // Max concurrent message handlers per client; the read loop blocks beyond this
 )
 
 // region Web Socket client structure and factory methods ---------------------------------------------------------------
@@ -30,6 +31,7 @@ type WSClient struct {
 	onDisconnected DisconnectedCb  // Client disconnect callback
 	send           chan []byte     // Outbound message queue (never closed; gated by done)
 	done           chan struct{}   // Closed once when the client is shutting down
+	handlerSlots   chan struct{}   // Semaphore bounding concurrent message handlers
 	closeOnce      sync.Once
 	disconnectOnce sync.Once
 }
@@ -72,6 +74,7 @@ func NewWsClientWithConfig(cfg WSClientConfig) IWSClient {
 		onDisconnected: cfg.OnDisconnect,
 		send:           make(chan []byte, wsSendBufferSize),
 		done:           make(chan struct{}),
+		handlerSlots:   make(chan struct{}, wsMaxHandlers),
 	}
 
 	if ws.conn != nil {
@@ -176,8 +179,14 @@ func (c *WSClient) readPump() {
 		}
 
 		if mh, ok := c.handlers[msg.MessageCode()]; ok && mh.Handler != nil {
+			select {
+			case c.handlerSlots <- struct{}{}:
+			case <-c.done:
+				return
+			}
 			go func(handler WSMessageHandler, message IWSMessage) {
 				defer func() {
+					<-c.handlerSlots
 					if rec := recover(); rec != nil {
 						logger.Error("WSClient handler panic for [%s] opcode %d: %v", c.id, message.MessageCode(), rec)
 					}

@@ -111,3 +111,11 @@ func TestLegacyCTRFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, appName, actual)
 }
+
+func TestCredentialsNotAcceptedAsApiKey(t *testing.T) {
+	tu := utils.TokenUtils().WithSecrets(secret, signing)
+	cred, err := tu.CreateCredentials(`{"user":"u"}`)
+	require.NoError(t, err)
+	_, err = tu.ParseApiKey(cred)
+	require.Error(t, err)
+}

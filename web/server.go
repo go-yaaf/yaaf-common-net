@@ -43,6 +43,19 @@ type ApiKeyValidatorFunc func(appName, restPath, method string) error
 // OAuthTokenValidatorFunc validates an OAuth access token (non-empty ClientId) against the normalized request path and HTTP method.
 type OAuthTokenValidatorFunc func(td *TokenData, restPath, method string) error
 
+// TokenValidatorFunc validates parsed access token data (e.g. subject status or revocation) on every authenticated request.
+type TokenValidatorFunc func(td *TokenData) error
+
+const (
+	defaultReadTimeout        = 60 * time.Second
+	defaultMaxBodyBytes       = 10 << 20 // 10 MiB
+	defaultMaxSessionLifetime = 24 * time.Hour
+	tokenRenewalWindow        = 30 * time.Minute
+)
+
+// proxyCredentialHeaders are client credentials stripped before forwarding to reverse proxy targets.
+var proxyCredentialHeaders = []string{"Authorization", "X-API-KEY", "X-ACCESS-TOKEN", "Cookie"}
+
 type reverseProxyConfig struct {
 	path    string
 	target  string
@@ -51,43 +64,51 @@ type reverseProxyConfig struct {
 
 // Server is the main web server structure.
 type Server struct {
-	mu                sync.RWMutex
-	engine            *gin.Engine
-	httpSrv           *http.Server
-	version           string
-	appName           string
-	templatesPath     string
-	trustedProxies    []string
-	readTimeout       time.Duration
-	writeTimeout      time.Duration
-	idleTimeout       time.Duration
-	entries           map[string]RestEntry         // Map of lowercased "METHOD /full/path" -> RestEntry
-	apiPrefixes       []string                     // Non-root registered API base prefixes for SPA fallback
-	registries        map[string]IWSClientRegistry // Map of WebSocket group name -> client registry
-	skipList          map[string]int               // Exact path skip validation flags
-	skipPrefixes      map[string]int               // Path prefix skip validation flags
-	pathPrefixStrip   string                       // Optional leading prefix stripped before ACL/skip-prefix matching
-	allowedOrigins    []string                     // Explicit CORS allowed origins (defaults to localhost dev origins when empty)
-	headers           map[string]string            // Custom headers
-	apiKeyValidatorFn ApiKeyValidatorFunc          // Optional custom API key ACL validator
-	oauthValidatorFn  OAuthTokenValidatorFunc      // Optional custom OAuth token validator
-	proxies           []reverseProxyConfig         // Configured reverse proxies
+	mu                 sync.RWMutex
+	engine             *gin.Engine
+	httpSrv            *http.Server
+	version            string
+	appName            string
+	templatesPath      string
+	trustedProxies     []string
+	readTimeout        time.Duration
+	writeTimeout       time.Duration
+	idleTimeout        time.Duration
+	maxBodyBytes       int64
+	maxSessionLifetime time.Duration
+	entries            map[string]RestEntry         // Map of lowercased "METHOD /full/path" -> RestEntry
+	apiPrefixes        []string                     // Non-root registered API base prefixes for SPA fallback
+	registries         map[string]IWSClientRegistry // Map of WebSocket group name -> client registry
+	skipList           map[string]int               // Exact lowercased "METHOD /path" skip validation flags
+	skipPrefixes       map[string]int               // Path prefix skip validation flags
+	pathPrefixStrip    string                       // Optional leading prefix stripped before ACL/skip-prefix matching
+	allowedOrigins     []string                     // Explicit CORS allowed origins (defaults to localhost dev origins when empty)
+	headers            map[string]string            // Custom headers
+	apiKeyValidatorFn  ApiKeyValidatorFunc          // Optional custom API key ACL validator
+	oauthValidatorFn   OAuthTokenValidatorFunc      // Optional custom OAuth token validator
+	tokenValidatorFn   TokenValidatorFunc           // Optional custom access token validator
+	proxies            []reverseProxyConfig         // Configured reverse proxies
 }
 
 // NewWebServer creates a new Server with CORS, redacted access logging, panic recovery, and API version headers.
 func NewWebServer() *Server {
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
+	// Trust no proxies until WithTrustedProxies is called, so ClientIP() is not spoofable via Handler().
+	_ = engine.SetTrustedProxies(nil)
 
 	server := &Server{
-		engine:       engine,
-		version:      "1.0.0",
-		idleTimeout:  60 * time.Second,
-		entries:      make(map[string]RestEntry),
-		registries:   make(map[string]IWSClientRegistry),
-		skipList:     make(map[string]int),
-		skipPrefixes: make(map[string]int),
-		headers:      make(map[string]string),
+		engine:             engine,
+		version:            "1.0.0",
+		readTimeout:        defaultReadTimeout,
+		idleTimeout:        60 * time.Second,
+		maxBodyBytes:       defaultMaxBodyBytes,
+		maxSessionLifetime: defaultMaxSessionLifetime,
+		entries:            make(map[string]RestEntry),
+		registries:         make(map[string]IWSClientRegistry),
+		skipList:           make(map[string]int),
+		skipPrefixes:       make(map[string]int),
+		headers:            make(map[string]string),
 	}
 
 	engine.Use(
@@ -95,6 +116,7 @@ func NewWebServer() *Server {
 		gin.CustomRecovery(customRecovery),
 		server.corsMiddleware(),
 		server.apiVersion(),
+		server.maxBodyLimiter(),
 	)
 
 	serverInst = server
@@ -137,8 +159,22 @@ func (s *Server) WithOAuthValidator(fn OAuthTokenValidatorFunc) *Server {
 	return s
 }
 
+// WithTokenValidator sets a custom access token validator (e.g. reject disabled subjects or revoked tokens).
+func (s *Server) WithTokenValidator(fn TokenValidatorFunc) *Server {
+	s.tokenValidatorFn = fn
+	return s
+}
+
+// WithMaxSessionLifetime caps how long first-party tokens keep being renewed after first issue
+// (default 24h). Zero disables the cap.
+func (s *Server) WithMaxSessionLifetime(d time.Duration) *Server {
+	s.maxSessionLifetime = d
+	return s
+}
+
 // WithSkipPath registers a path prefix with skip validation flags (APIKEY, SKIP_TOKEN, TOKEN).
 // A prefix of "/" or "" matches only the exact root path to prevent bypassing auth globally.
+// A prefix without a trailing slash matches only at a path segment boundary ("/oauth" matches "/oauth/x", not "/oauthx").
 func (s *Server) WithSkipPath(pathPrefix string, skipFlag int) *Server {
 	s.skipPrefixes[strings.ToLower(pathPrefix)] = skipFlag
 	return s
@@ -158,7 +194,7 @@ func (s *Server) WithAllowedOrigins(origins ...string) *Server {
 	return s
 }
 
-// WithTimeouts configures HTTP server ReadTimeout, WriteTimeout, and IdleTimeout.
+// WithTimeouts configures HTTP server ReadTimeout (default 60s), WriteTimeout, and IdleTimeout.
 // A zero WriteTimeout disables the write deadline (recommended when serving SSE/WebSockets).
 func (s *Server) WithTimeouts(readTimeout, writeTimeout, idleTimeout time.Duration) *Server {
 	s.readTimeout = readTimeout
@@ -169,22 +205,17 @@ func (s *Server) WithTimeouts(readTimeout, writeTimeout, idleTimeout time.Durati
 	return s
 }
 
-// WithMaxBodyBytes registers a middleware capping request body size via http.MaxBytesReader.
+// WithMaxBodyBytes caps request body size via http.MaxBytesReader (default 10 MiB). Zero or negative disables the cap.
 func (s *Server) WithMaxBodyBytes(maxBytes int64) *Server {
-	if maxBytes > 0 {
-		s.engine.Use(func(c *gin.Context) {
-			if c.Request.Body != nil {
-				c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
-			}
-			c.Next()
-		})
-	}
+	s.maxBodyBytes = maxBytes
 	return s
 }
 
 // WithTrustedProxies configures trusted proxy CIDRs/IPs on the Gin engine.
+// Invalid entries are reported as an error by Start.
 func (s *Server) WithTrustedProxies(proxies []string) *Server {
 	s.trustedProxies = append([]string(nil), proxies...)
+	_ = s.engine.SetTrustedProxies(s.trustedProxies)
 	return s
 }
 
@@ -265,11 +296,26 @@ func (s *Server) normalizeRestPath(rawPath string) string {
 
 // matchSkipPrefix reports whether candidate matches prefix.
 // A prefix of "/" or "" matches only the exact root path ("/" or "") so auth is never bypassed globally.
+// A prefix without a trailing slash matches only the exact path or at a "/" segment boundary.
 func matchSkipPrefix(candidate, prefix string) bool {
 	if prefix == "/" || prefix == "" {
 		return candidate == "/" || candidate == ""
 	}
-	return strings.HasPrefix(candidate, prefix)
+	if !strings.HasPrefix(candidate, prefix) {
+		return false
+	}
+	return strings.HasSuffix(prefix, "/") || len(candidate) == len(prefix) || candidate[len(prefix)] == '/'
+}
+
+// hasDotSegment reports whether p contains "." or ".." segments, which a wrapped handler
+// (e.g. http.FileServer) may resolve to a path outside the matched skip prefix.
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // lookupEntry resolves a RestEntry in O(1) using Gin's matched fullPath when available,
@@ -316,22 +362,25 @@ func (s *Server) lookupEntry(method, fullPath, rawPath string) (RestEntry, bool)
 }
 
 // getEntrySkipFlag returns the matched entry's Skip flag OR'd with skipList and skipPrefixes matches.
+// Paths containing dot segments never skip validation.
 func (s *Server) getEntrySkipFlag(method, fullPath, rawPath string) int {
+	if hasDotSegment(rawPath) {
+		return 0
+	}
+
 	lowerPath := strings.ToLower(rawPath)
 	normalizedPath := s.normalizeRestPath(rawPath)
+	lowerMethod := strings.ToLower(method)
 	flag := 0
 
 	if entry, ok := s.lookupEntry(method, fullPath, rawPath); ok {
 		flag |= entry.Skip
 	}
 
-	if f, ok := s.skipList[rawPath]; ok {
+	if f, ok := s.skipList[lowerMethod+" "+lowerPath]; ok {
 		flag |= f
 	}
-	if f, ok := s.skipList[lowerPath]; ok {
-		flag |= f
-	}
-	if f, ok := s.skipList[normalizedPath]; ok {
+	if f, ok := s.skipList[lowerMethod+" "+normalizedPath]; ok {
 		flag |= f
 	}
 
@@ -392,7 +441,8 @@ func (s *Server) Start(port int) error {
 		if err != nil {
 			return err
 		}
-		s.engine.Any(p.path, handler)
+		// Proxied routes are authenticated like any API route; use WithSkipPath to expose public upstreams.
+		s.engine.Any(p.path, disableCache(), s.apiKeyValidator(), s.tokenValidator(), handler)
 	}
 
 	if len(s.templatesPath) > 0 {
@@ -571,7 +621,7 @@ func (s *Server) registerWSEndpoint(ep IWSEndpointConfig, authenticated bool) {
 		return
 	}
 
-	s.skipList[strings.ToLower(ep.Path())] = TOKEN
+	s.skipList["get "+strings.ToLower(ep.Path())] = TOKEN
 	s.engine.GET(ep.Path(), handler)
 }
 
@@ -659,6 +709,13 @@ func (s *Server) apiKeyValidator() gin.HandlerFunc {
 
 		restPath := s.normalizeRestPath(c.Request.URL.Path)
 
+		// Legacy AES-CTR decryption never fails, so without an app name/ACL check any hex string would pass.
+		if s.apiKeyValidatorFn == nil && len(s.appName) == 0 && utils.TokenUtils().LegacyCTRFallbackEnabled() {
+			logger.Warn("legacy CTR API key fallback requires WithAppName or WithApiKeyValidator; rejecting request")
+			writeAuthError(c, http.StatusForbidden, "invalid API key")
+			return
+		}
+
 		// OAuth access token path: when an OAuth validator is configured and a valid JWT
 		// carries a non-empty ClientId, enforce it instead of requiring X-API-KEY.
 		if s.oauthValidatorFn != nil {
@@ -729,6 +786,13 @@ func (s *Server) tokenValidator() gin.HandlerFunc {
 			c.Set(tokenContextKey, td)
 		}
 
+		if s.tokenValidatorFn != nil {
+			if err := s.tokenValidatorFn(td); err != nil {
+				writeAuthError(c, http.StatusUnauthorized, "invalid auth token")
+				return
+			}
+		}
+
 		roles := s.getEntryRoleFlag(c.Request.Method, c.FullPath(), c.Request.URL.Path)
 		if roles > 0 && roles&td.SubjectRole == 0 {
 			writeAuthError(c, http.StatusUnauthorized, "user role not authorized")
@@ -741,8 +805,20 @@ func (s *Server) tokenValidator() gin.HandlerFunc {
 			return
 		}
 
+		// Sliding renewal, capped at IssuedAt + maxSessionLifetime so a stolen token cannot live forever.
+		now := int64(entity.Now())
 		renewed := *td
-		renewed.ExpiresIn = int64(entity.Now() + 1000*60*30)
+		if renewed.IssuedAt == 0 {
+			renewed.IssuedAt = now // legacy token without issue time: start the session clock now
+		}
+		renewed.ExpiresIn = now + tokenRenewalWindow.Milliseconds()
+		if s.maxSessionLifetime > 0 {
+			renewed.ExpiresIn = min(renewed.ExpiresIn, renewed.IssuedAt+s.maxSessionLifetime.Milliseconds())
+		}
+		if renewed.ExpiresIn <= td.ExpiresIn {
+			c.Next()
+			return
+		}
 		token, err := utils.TokenUtils().CreateToken(&renewed)
 		if err != nil {
 			writeAuthError(c, http.StatusInternalServerError, "error renewing auth token")
@@ -765,6 +841,15 @@ func getTokenData(c *gin.Context) *TokenData {
 		return nil
 	}
 	return td
+}
+
+func (s *Server) maxBodyLimiter() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if s.maxBodyBytes > 0 && c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, s.maxBodyBytes)
+		}
+		c.Next()
+	}
 }
 
 func disableCache() gin.HandlerFunc {
@@ -861,6 +946,14 @@ func reverseProxy(target string, headers map[string]string) (gin.HandlerFunc, er
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(remote)
 			pr.SetXForwarded()
+			// Never leak client credentials to the upstream; configured headers may re-add them explicitly.
+			for _, h := range proxyCredentialHeaders {
+				pr.Out.Header.Del(h)
+			}
+			if q := pr.Out.URL.Query(); q.Has("token") {
+				q.Del("token")
+				pr.Out.URL.RawQuery = q.Encode()
+			}
 			for k, v := range headers {
 				pr.Out.Header.Set(k, v)
 			}

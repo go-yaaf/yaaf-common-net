@@ -63,7 +63,7 @@ func checkWSOrigin(r *http.Request) bool {
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:    4096,
 	WriteBufferSize:   4096,
-	EnableCompression: true,
+	EnableCompression: false, // gorilla's read limit applies to compressed bytes, enabling decompression bombs
 	CheckOrigin:       checkWSOrigin,
 }
 

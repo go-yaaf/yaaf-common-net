@@ -479,9 +479,12 @@ func TestServerReverseProxyInvalidTargetReturnsError(t *testing.T) {
 }
 
 func TestServerReverseProxyOverwritesHeader(t *testing.T) {
-	var seenHeader string
+	var seenHeader, seenAuth, seenCookie, seenQuery string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenHeader = strings.Join(r.Header.Values("X-Injected"), ",")
+		seenAuth = r.Header.Get("Authorization") + r.Header.Get("X-API-KEY") + r.Header.Get("X-ACCESS-TOKEN")
+		seenCookie = r.Header.Get("Cookie")
+		seenQuery = r.URL.RawQuery
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("proxied-ok"))
 	}))
@@ -494,6 +497,8 @@ func TestServerReverseProxyOverwritesHeader(t *testing.T) {
 	require.NoError(t, ln.Close())
 
 	srv := web.NewWebServer().
+		WithSecrets(secret, signing).
+		WithSkipPath("/proxy/", web.TOKEN).
 		WithReverseProxy("/proxy/*path", upstream.URL, map[string]string{
 			"X-Injected": "trusted",
 		})
@@ -509,7 +514,7 @@ func TestServerReverseProxyOverwritesHeader(t *testing.T) {
 		require.NoError(t, <-errCh)
 	}()
 
-	targetURL := fmt.Sprintf("http://127.0.0.1:%d/proxy/hello", port)
+	targetURL := fmt.Sprintf("http://127.0.0.1:%d/proxy/hello?token=secret-token&q=1", port)
 	var resp *http.Response
 	require.Eventually(t, func() bool {
 		req, reqErr := http.NewRequest(http.MethodGet, targetURL, nil)
@@ -517,6 +522,9 @@ func TestServerReverseProxyOverwritesHeader(t *testing.T) {
 			return false
 		}
 		req.Header.Set("X-Injected", "spoofed")
+		req.Header.Set("Authorization", "Bearer client-token")
+		req.Header.Set("X-API-KEY", "client-key")
+		req.Header.Set("Cookie", "session=client")
 		r, doErr := http.DefaultClient.Do(req)
 		if doErr != nil {
 			return false
@@ -531,4 +539,170 @@ func TestServerReverseProxyOverwritesHeader(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, "proxied-ok", string(body))
 	require.Equal(t, "trusted", seenHeader)
+	// Client credentials are never forwarded upstream
+	require.Empty(t, seenAuth)
+	require.Empty(t, seenCookie)
+	require.Equal(t, "q=1", seenQuery)
+}
+
+func TestServerReverseProxyRequiresAuthByDefault(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	srv := web.NewWebServer().
+		WithSecrets(secret, signing).
+		WithReverseProxy("/internal/*path", upstream.URL, nil)
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Start(port) }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		require.NoError(t, <-errCh)
+	}()
+
+	require.Eventually(t, func() bool {
+		resp, doErr := http.Get(fmt.Sprintf("http://127.0.0.1:%d/internal/x", port))
+		if doErr != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusForbidden
+	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestServerSkipPathHardening(t *testing.T) {
+	srv, _, _, _ := newTestServer(t)
+	srv.AddHandler("/files", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.WithSkipPath("/files/public/", web.TOKEN).
+		WithSkipPath("/oauth", web.TOKEN)
+
+	// Dot segments never inherit a skip prefix
+	w := performReq(srv.Handler(), http.MethodGet, "/files/public/../secret", nil)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	w = performReq(srv.Handler(), http.MethodGet, "/files/public/ok", nil)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// Prefix without trailing slash matches only at a segment boundary
+	srv.AddHandler("/oauthadmin", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	w = performReq(srv.Handler(), http.MethodGet, "/oauthadmin/x", nil)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	w = performReq(srv.Handler(), http.MethodGet, "/oauth/authorize", nil)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// Unauthenticated WebSocket path does not skip auth for other methods on the same path
+	srv.AddRESTEndpoints(&testHubEndpoint{})
+	srv.AddWebSocketEndpoints(&testEchoWSEndpoint{group: "skip-test", path: "/hub/ws"})
+	w = performReq(srv.Handler(), http.MethodPost, "/hub/ws", nil)
+	require.Equal(t, http.StatusForbidden, w.Code)
+}
+
+type testHubEndpoint struct {
+	web.BaseEndPoint
+}
+
+func (e *testHubEndpoint) Path() string { return "/hub" }
+
+func (e *testHubEndpoint) RestEntries() []web.RestEntry {
+	return []web.RestEntry{
+		{Method: http.MethodPost, Path: "/ws", Handler: func(c *gin.Context) { c.Status(http.StatusOK) }},
+	}
+}
+
+func TestServerTokenValidatorAndSessionLifetime(t *testing.T) {
+	tu := utils.TokenUtils().WithSecrets(secret, signing)
+	apiKey, err := tu.CreateApiKey("test-app")
+	require.NoError(t, err)
+
+	now := int64(entity.Now())
+	oldSession, err := tu.CreateToken(&model.TokenData{
+		SubjectId: "user-old", SubjectRole: 2, Status: 1,
+		ExpiresIn: now + 1000*60*10,
+		IssuedAt:  now - (24*time.Hour + time.Minute).Milliseconds(),
+	})
+	require.NoError(t, err)
+	disabled, err := tu.CreateToken(&model.TokenData{
+		SubjectId: "user-disabled", SubjectRole: 2, Status: 0,
+		ExpiresIn: now + 1000*60*10,
+	})
+	require.NoError(t, err)
+
+	srv := web.NewWebServer().
+		WithSecrets(secret, signing).
+		WithAppName("test-app").
+		WithTokenValidator(func(td *model.TokenData) error {
+			if td.Status != 1 {
+				return fmt.Errorf("subject disabled")
+			}
+			return nil
+		}).
+		AddRESTEndpoints(&testItemsEndpoint{})
+
+	// Session older than max lifetime is still valid until expiry but no longer renewed
+	w := performReq(srv.Handler(), http.MethodGet, "/v1/items/1", map[string]string{"X-API-KEY": apiKey, "X-ACCESS-TOKEN": oldSession})
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Empty(t, w.Header().Get("X-ACCESS-TOKEN"))
+
+	// Custom token validator rejects disabled subjects
+	w = performReq(srv.Handler(), http.MethodGet, "/v1/items/1", map[string]string{"X-API-KEY": apiKey, "X-ACCESS-TOKEN": disabled})
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+
+	// Renewed tokens preserve the original issue time
+	fresh := mustCreateUserToken(t, tu)
+	orig, err := tu.ParseToken(fresh)
+	require.NoError(t, err)
+	w = performReq(srv.Handler(), http.MethodGet, "/v1/items/1", map[string]string{"X-API-KEY": apiKey, "X-ACCESS-TOKEN": fresh})
+	require.Equal(t, http.StatusOK, w.Code)
+	renewed, err := tu.ParseToken(w.Header().Get("X-ACCESS-TOKEN"))
+	require.NoError(t, err)
+	require.Equal(t, orig.IssuedAt, renewed.IssuedAt)
+}
+
+func TestServerLegacyCTRFallbackRequiresAppCheck(t *testing.T) {
+	utils.TokenUtils().WithSecrets(secret, signing)
+	srv := web.NewWebServer().
+		WithSecrets(secret, signing).
+		WithLegacyCTRFallback(true).
+		AddRESTEndpoints(&testItemsEndpoint{})
+	defer utils.TokenUtils().WithLegacyCTRFallback(false)
+
+	// Any hex string decrypts under CTR; without WithAppName/validator it must be rejected
+	w := performReq(srv.Handler(), http.MethodGet, "/v1/items/skip-token", map[string]string{
+		"X-API-KEY": strings.Repeat("ab", 32),
+	})
+	require.Equal(t, http.StatusForbidden, w.Code)
+}
+
+func TestServerDefaultBodyLimit(t *testing.T) {
+	srv := web.NewWebServer()
+	srv.Engine().POST("/upload", func(c *gin.Context) {
+		if _, err := io.ReadAll(c.Request.Body); err != nil {
+			c.Status(http.StatusRequestEntityTooLarge)
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader(strings.Repeat("x", 11<<20)))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+
+	// Raising the limit replaces the default rather than stacking with it
+	srv.WithMaxBodyBytes(20 << 20)
+	req = httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader(strings.Repeat("x", 11<<20)))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
 }
