@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -82,8 +83,10 @@ func TestLookupGeoAndAddressPreservesOrderAndRemovesDuplicates(t *testing.T) {
 	require.Len(t, result, 2)
 	require.Equal(t, int32(1), atomic.LoadInt32(&requests))
 
-	require.Equal(t, "AU", result[0].CountryName)
-	require.Equal(t, "US", result[1].CountryName)
+	require.Equal(t, "AU", result[0].CountryCode)
+	require.Equal(t, "Australia", result[0].CountryName)
+	require.Equal(t, "US", result[1].CountryCode)
+	require.Equal(t, "United States of America", result[1].CountryName)
 	require.Equal(t, "1.1.1.1", result[0].IP)
 	require.Equal(t, "8.8.8.8", result[1].IP)
 	require.Equal(t, -27.4748, result[0].Latitude)
@@ -185,8 +188,10 @@ func TestLookupGeoAndAddressSkipsPrivateIPs(t *testing.T) {
 	require.Equal(t, int32(1), atomic.LoadInt32(&requests))
 	require.Equal(t, "1.1.1.1", result[0].IP)
 	require.Equal(t, "8.8.8.8", result[1].IP)
-	require.Equal(t, "AU", result[0].CountryName)
-	require.Equal(t, "US", result[1].CountryName)
+	require.Equal(t, "AU", result[0].CountryCode)
+	require.Equal(t, "Australia", result[0].CountryName)
+	require.Equal(t, "US", result[1].CountryCode)
+	require.Equal(t, "United States of America", result[1].CountryName)
 }
 
 func TestLookupGeoAndAddressReturnsEmptyForOnlyPrivateIPs(t *testing.T) {
@@ -311,8 +316,10 @@ func TestLookupGeoAndAddressFallsBackToSingleLookupOnBulkUnauthorized(t *testing
 	require.Equal(t, int32(2), atomic.LoadInt32(&singleRequests))
 	require.Equal(t, "1.1.1.1", result[0].IP)
 	require.Equal(t, "8.8.8.8", result[1].IP)
-	require.Equal(t, "AU", result[0].CountryName)
-	require.Equal(t, "US", result[1].CountryName)
+	require.Equal(t, "AU", result[0].CountryCode)
+	require.Equal(t, "Australia", result[0].CountryName)
+	require.Equal(t, "US", result[1].CountryCode)
+	require.Equal(t, "United States of America", result[1].CountryName)
 }
 
 func TestLookupGeoAndAddressDoesNotFallbackOnBulkServerError(t *testing.T) {
@@ -344,4 +351,149 @@ func TestLookupGeoAndAddressDoesNotFallbackOnBulkServerError(t *testing.T) {
 	require.Nil(t, result)
 	require.Equal(t, int32(0), atomic.LoadInt32(&singleRequests))
 	require.Contains(t, err.Error(), "bulk lookup failed")
+}
+
+func TestGetKnownDnsIPsConcurrentAndImmutable(t *testing.T) {
+	ipUtils := IPUtils("")
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			list := ipUtils.GetKnownDnsIPs()
+			require.NotEmpty(t, list)
+			list[0] = "0.0.0.0"
+			require.True(t, ipUtils.IsKnownDnsIP("8.8.8.8"))
+			require.False(t, ipUtils.IsKnownDnsIP("0.0.0.0"))
+		}()
+	}
+	wg.Wait()
+
+	list := ipUtils.GetKnownDnsIPs()
+	require.Equal(t, "8.8.8.8", list[0])
+	// Verify no duplicate CleanBrowsing entry
+	seen := make(map[string]struct{}, len(list))
+	for _, ip := range list {
+		_, dup := seen[ip]
+		require.False(t, dup, "duplicate DNS IP %s", ip)
+		seen[ip] = struct{}{}
+	}
+}
+
+func TestGeoLookupWKTAndFullAddressLookup(t *testing.T) {
+	var requests atomic.Int32
+	client := &http.Client{
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			requests.Add(1)
+			require.Equal(t, http.MethodGet, r.Method)
+			require.Equal(t, "Bearer test-key", r.Header.Get("Authorization"))
+			require.Empty(t, r.URL.Query().Get("key"))
+			require.Equal(t, "8.8.8.8", r.URL.Query().Get("ip"))
+
+			payload, err := json.Marshal(bulkLookupResult{
+				CountryCode: "US",
+				CountryName: "United States of America",
+				RegionName:  "California",
+				CityName:    "Mountain View",
+				Latitude:    37.4056,
+				Longitude:   -122.0775,
+				ZipCode:     "94043",
+				TimeZone:    "-07:00",
+				ASNumber:    "15169",
+				ASName:      "Google LLC",
+			})
+			require.NoError(t, err)
+
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(payload)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	ipUtils := &IPUtilsStruct{
+		apiKey:        "test-key",
+		httpClient:    client,
+		singleBaseURL: "https://api.ip2location.io/",
+	}
+
+	// Empty API key rejected
+	_, err := IPUtils("").GeoLookupWKT("8.8.8.8")
+	require.Error(t, err)
+	_, err = IPUtils("").FullAddressLookup("8.8.8.8")
+	require.Error(t, err)
+
+	// Invalid IP rejected before hitting network
+	_, err = ipUtils.GeoLookupWKT("not-an-ip")
+	require.Error(t, err)
+	_, err = ipUtils.FullAddressLookup("not-an-ip")
+	require.Error(t, err)
+	require.Equal(t, int32(0), requests.Load())
+
+	wkt, err := ipUtils.GeoLookupWKT("8.8.8.8")
+	require.NoError(t, err)
+	require.Equal(t, "POINT(-122.077500 37.405600)", wkt)
+
+	addr, err := ipUtils.FullAddressLookup("8.8.8.8")
+	require.NoError(t, err)
+	require.Equal(t, "US", addr.CountryCode)
+	require.Equal(t, "United States of America", addr.CountryName)
+	require.Equal(t, "Google LLC", addr.ASName)
+	require.Equal(t, "15169", addr.ASNumber)
+	require.Equal(t, int32(2), requests.Load())
+}
+
+func TestLookupGeoAndAddressRejectsOversizedResponse(t *testing.T) {
+	_, err := readBoundedBody(bytes.NewReader(make([]byte, 12)), 8)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds 8 bytes")
+
+	data, err := readBoundedBody(bytes.NewReader([]byte("12345678")), 8)
+	require.NoError(t, err)
+	require.Equal(t, "12345678", string(data))
+}
+
+func TestLookupGeoAndAddressSkipsNonPublicIPs(t *testing.T) {
+	var requests atomic.Int32
+	client := &http.Client{
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			requests.Add(1)
+			return nil, fmt.Errorf("request should not be executed")
+		}),
+	}
+
+	ipUtils := &IPUtilsStruct{
+		apiKey:      "test-key",
+		httpClient:  client,
+		bulkBaseURL: "https://bulk.ip2location.io/",
+	}
+
+	nonPublic := []string{
+		"127.0.0.1",
+		"::1",
+		"169.254.1.1",
+		"0.0.0.0",
+		"224.0.0.1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+	}
+	result, err := ipUtils.LookupGeoAndAddress(nonPublic)
+	require.NoError(t, err)
+	require.Empty(t, result)
+	require.Equal(t, int32(0), requests.Load())
+}
+
+func TestDnsLookupPropagatesErrors(t *testing.T) {
+	ipUtils := IPUtils("")
+
+	name, err := ipUtils.DnsLookup("")
+	require.NoError(t, err)
+	require.Empty(t, name)
+
+	_, err = ipUtils.DnsLookup("not-an-ip")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "dns lookup failed")
 }

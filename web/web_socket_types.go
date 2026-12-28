@@ -53,8 +53,6 @@ func NewWsPingMessage() IWSMessage {
 	return WSPingMessage{WSMessageHeader: WSMessageHeader{OpCode: WsPingOpCode}}
 }
 
-var pingMessage = NewWsPingMessage()
-
 // endregion
 
 // region Web Socket Raw message ---------------------------------------------------------------------------------------
@@ -97,7 +95,7 @@ type DisconnectedCb func(IWSClient)
 
 // WSConnectParams is the configuration for a web socket connection
 type WSConnectParams struct {
-	Url                string      // Full url (int is case path and host are ignored)
+	Url                string      // Full url (in which case path and host are ignored)
 	Path               string      // URL path segment
 	Host               string      // url host + port
 	WriteBufferSize    int         // Write buffer size (if not provided use the default 8K buffer)
@@ -152,17 +150,15 @@ func NewJsonDecoder() IMessageDecoder {
 	return &JsonDecoder{}
 }
 
-// Encode encodes a message to JSON
-func (_ JsonDecoder) Encode(m IWSMessage) (result []byte, err error) {
+// Encode encodes a message to JSON.
+func (JsonDecoder) Encode(m IWSMessage) (result []byte, err error) {
 	return json.Marshal(m)
 }
 
-// Decode decodes a JSON message
-func (_ JsonDecoder) Decode(buffer []byte) (msg IWSMessage, err error) {
-
-	bm := &WSMessageHeader{}
-
-	if err = json.Unmarshal(buffer, bm); err != nil {
+// Decode decodes a JSON message.
+func (JsonDecoder) Decode(buffer []byte) (msg IWSMessage, err error) {
+	var bm WSMessageHeader
+	if err = json.Unmarshal(buffer, &bm); err != nil {
 		return nil, err
 	}
 
@@ -185,7 +181,7 @@ func (_ JsonDecoder) Decode(buffer []byte) (msg IWSMessage, err error) {
 			Body: buffer,
 		}
 	}
-	return
+	return msg, nil
 }
 
 // endregion
@@ -200,14 +196,14 @@ type WSEntry struct {
 	Handler WSMessageHandler   // Message handler function
 }
 
-// IWSEndpointConfig ia a Web socket endpoint configuration interface
+// IWSEndpointConfig is a WebSocket endpoint configuration interface.
 type IWSEndpointConfig interface {
 	Group() string        // Web socket registry group
 	Path() string         // Web socket endpoint path
 	WSEntries() []WSEntry // List of Web socket entries configuration
 }
 
-// IWSClientRegistry is aWeb socket client registry
+// IWSClientRegistry is a WebSocket client registry.
 type IWSClientRegistry interface {
 	Start()
 	RegisterClient(c IWSClient)

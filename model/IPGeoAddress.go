@@ -2,10 +2,11 @@ package model
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
-// IPGeoAddress represents a WGS85 geographic location
+// IPGeoAddress represents a WGS84 geographic location
 type IPGeoAddress struct {
 	IP          string  `json:"ip"`           // IP address
 	CountryCode string  `json:"country_code"` // Country code (2 letters)
@@ -91,23 +92,29 @@ func (p *IPGeoAddress) WithASNumber(value string) *IPGeoAddress {
 	return p
 }
 
-// String returns string representation of the point in the provided format
-// If format is empty, a default format is used
-func (p *IPGeoAddress) String(format string) string {
+// String returns the default string representation of the address (implements fmt.Stringer).
+func (p *IPGeoAddress) String() string {
+	return fmt.Sprintf("[%s], %s, %s, %s %s", p.ASName, p.CityName, p.RegionName, p.CountryName, p.ZipCode)
+}
+
+// Format returns a string representation of the address in the provided format.
+// If format is empty, the default String() format is used.
+func (p *IPGeoAddress) Format(format string) string {
 	if len(format) == 0 {
-		return fmt.Sprintf("[%s], %s, %s, %s %s)", p.ASName, p.CityName, p.RegionName, p.CountryName, p.ZipCode)
-	} else {
-		format = strings.ReplaceAll(format, "{ip}", p.IP)
-		format = strings.ReplaceAll(format, "{country_code}", p.CountryCode)
-		format = strings.ReplaceAll(format, "{country_name}", p.CountryName)
-		format = strings.ReplaceAll(format, "{region_name}", p.RegionName)
-		format = strings.ReplaceAll(format, "{city_name}", p.CityName)
-		format = strings.ReplaceAll(format, "{latitude}", fmt.Sprintf("%f", p.Latitude))
-		format = strings.ReplaceAll(format, "{longitude}", fmt.Sprintf("%f", p.Longitude))
-		format = strings.ReplaceAll(format, "{zip_code}", p.ZipCode)
-		format = strings.ReplaceAll(format, "{time_zone}", p.TimeZone)
-		format = strings.ReplaceAll(format, "{as_name}", p.ASName)
-		format = strings.ReplaceAll(format, "{as_number}", p.ASNumber)
-		return format
+		return p.String()
 	}
+	replacer := strings.NewReplacer(
+		"{ip}", p.IP,
+		"{country_code}", p.CountryCode,
+		"{country_name}", p.CountryName,
+		"{region_name}", p.RegionName,
+		"{city_name}", p.CityName,
+		"{latitude}", strconv.FormatFloat(p.Latitude, 'f', 6, 64),
+		"{longitude}", strconv.FormatFloat(p.Longitude, 'f', 6, 64),
+		"{zip_code}", p.ZipCode,
+		"{time_zone}", p.TimeZone,
+		"{as_name}", p.ASName,
+		"{as_number}", p.ASNumber,
+	)
+	return replacer.Replace(format)
 }

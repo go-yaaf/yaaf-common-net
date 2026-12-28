@@ -29,8 +29,8 @@ Core capabilities:
 | `web/base_endpoint.go` | `BaseEndPoint` (param/token helpers), `TokenFromRequest(c)`, skip constants (`UNKNOWN`, `APIKEY`, `SKIP_TOKEN`, `TOKEN`). |
 | `web/base_def.go` | `RestEntry`, `RestEndpoint`, and `joinRoutePath` (prevents double slashes in route IDs). |
 | `web/messages.go` | Generic JSON request/response envelopes (`ActionResponse`, `EntityResponse`, `EntitiesResponse`, `BaseRestResponse`). |
-| `web/web_socket_*.go` | WebSocket listener, client, registry, message header/decoder types, and `SetAllowedWSOrigins`. |
-| `utils/token_utils.go` | JWT create/parse (with OAuth `ClientId`/`Scope`), AES-GCM API-key and credentials crypto, opt-in legacy AES-CTR fallback. |
+| `web/web_socket_*.go` | WebSocket listener, client, registry, message header/decoder types, `WithWSClientID`, and `SetAllowedWSOrigins`. |
+| `utils/token_utils.go` | JWT create/parse (with OAuth `ClientId`/`Scope`), HKDF-SHA256 key derivation, AES-GCM API-key and credentials crypto, opt-in legacy AES-CTR fallback, per-instance `NewTokenUtils`. |
 | `utils/ip-utils.go` | IP geolocation (`IPUtils(apiKey)`), bulk lookup with single-lookup fallback, reverse DNS, known DNS helpers. |
 | `utils/port-utils.go` | Well-known port name/description lookup (`PortUtils()` singleton). |
 | `model/` | Shared data types: `TokenData` (includes `ClientId`, `Scope`), `IPGeoAddress`, `IPGeoPoint`. |
@@ -66,10 +66,10 @@ Core capabilities:
     endpoints both resolve to `"/"` or `""`.
 - **Route IDs**: `RestEntry.ID(base)` uses `joinRoutePath(base, b.Path)` so root groups
   (`"/"` or `""`) never produce double slashes (`//oauth/authorize`).
-- **Fluent builders**: `Server` methods (`WithAppName`, `WithSecrets`, `WithAPIVersion`,
+- **Fluent builders**: `Server` methods (`WithAppName`, `WithSecrets`, `WithTokenUtils`, `WithAPIVersion`,
   `WithLegacyCTRFallback`, `WithApiKeyValidator`, `WithOAuthValidator`, `WithTokenValidator`,
   `WithMaxSessionLifetime`, `WithSkipPath`,
-  `WithPathPrefixStrip`, `WithAllowedOrigins`, `WithTimeouts`, `WithMaxBodyBytes`,
+  `WithPathPrefixStrip`, `WithAllowedOrigins`, `WithAllowedWSOrigins`, `WithTimeouts`, `WithMaxBodyBytes`,
   `WithTrustedProxies`, `WithSecurityHeaders`, `WithHeader`, `WithMiddleware`,
   `WithReverseProxy`, `WithHtmlTemplates`, `AddRESTEndpoints`, `AddAgentEndpoint`,
   `AddHandler`, `AddAuthenticatedWebSocketEndpoints`, …) return `*Server` for chaining.
@@ -150,20 +150,24 @@ This library is on the auth/crypto path. When touching these files, prefer secur
 behavior and never reintroduce hardcoded credentials:
 
 - **`utils/token_utils.go`** — JWT signing key and AES key are **empty by default** and
-  MUST be supplied via `TokenUtils().WithSecrets(apiSecret, signingKey)` (both ≥ 32 chars).
-  The library **fails closed** (`ensureKeys()` panics) if they are unset. Do not add
-  fallback/default secrets. JWT parsing pins the algorithm to HS256; `encrypt` always uses
-  authenticated **AES-GCM**. Legacy unauthenticated AES-CTR decryption is strictly opt-in
-  via `WithLegacyCTRFallback(true)` and defaults to `false`; when enabled the server rejects
-  API keys unless `WithAppName` or `WithApiKeyValidator` is set. Credentials are encrypted with
+  MUST be supplied via `utils.NewTokenUtils(apiSecret, signingKey)`, `Server.WithSecrets(...)`,
+  or `TokenUtils().WithSecrets(apiSecret, signingKey)` (both ≥ 32 bytes; returns an error
+  instead of panicking). Keys are derived with HKDF-SHA256 using domain separation. Unconfigured
+  instances **fail closed** by returning `ErrSecretsNotConfigured`. Do not add fallback/default
+  secrets. JWT parsing pins the algorithm to HS256; `encrypt` always uses authenticated
+  **AES-GCM**. Legacy unauthenticated AES-CTR decryption is strictly opt-in via
+  `WithLegacyCTRFallback(true)` and defaults to `false`; when enabled the server rejects API
+  keys unless `WithAppName` or `WithApiKeyValidator` is set. Credentials are encrypted with
   purpose-bound GCM additional data so they cannot be used as API keys.
 - **`utils/ip-utils.go`** — the IP2Location API key must be passed by the caller
   (`IPUtils(apiKey)`); lookups return an error when it is empty. Do **not** hardcode a key.
-- **`web/web_socket_listener.go`** — WebSocket `CheckOrigin` allows same-host and
-  no-Origin (non-browser) clients only; additional origins must be allowlisted via
-  `web.SetAllowedWSOrigins(...)`. Do not revert to "allow all origins". Keep
-  `EnableCompression: false` (gorilla's read limit counts compressed bytes), and keep the
-  per-client handler semaphore in `web_socket_client.go`.
+- **`web/web_socket_listener.go`** — WebSocket `CheckOrigin` allows same-host (with non-empty
+  scheme and host) and no-Origin (non-browser) clients only; additional origins must be
+  allowlisted via `Server.WithAllowedWSOrigins(...)`, `NewListenerWithAllowedOrigins(...)`, or
+  the package-level fallback `web.SetAllowedWSOrigins(...)`. Use `web.WithWSClientID` /
+  `web.WSClientIDFromContext` for context-supplied client IDs. Do not revert to "allow all
+  origins". Keep `EnableCompression: false` (gorilla's read limit counts compressed bytes), and
+  keep the per-client handler semaphore in `web_socket_client.go`.
 - **`web/server.go`** —
   - CORS never defaults `Access-Control-Allow-Origin` to `*` (credential/token headers are
     exposed). Allowed origins are reflected explicitly via `WithAllowedOrigins` (defaulting
@@ -171,8 +175,8 @@ behavior and never reintroduce hardcoded credentials:
   - `WithSkipPath("/", ...)` / `WithSkipPath("", ...)` matches **only** exact `"/"` / `""`
     via `matchSkipPrefix`; never regress to `strings.HasPrefix(path, "/")`.
   - `customRecovery` must not echo panic details to the response.
-- **`web/base_endpoint.go`** — `ResolveRemoteIp` reads `X-Forwarded-For`, which is
-  client-spoofable; do not use it for security decisions without a trusted proxy chain.
+- **`web/base_endpoint.go`** — `ResolveRemoteIp` delegates to `c.ClientIP()`, which honors
+  `WithTrustedProxies` and ignores spoofed `X-Forwarded-For` headers when no proxies are trusted.
 
 If you change auth, crypto, CORS, or origin handling, call it out explicitly in your
 summary so a human can review it.

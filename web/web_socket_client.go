@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-yaaf/yaaf-common/logger"
@@ -32,6 +33,7 @@ type WSClient struct {
 	send           chan []byte     // Outbound message queue (never closed; gated by done)
 	done           chan struct{}   // Closed once when the client is shutting down
 	handlerSlots   chan struct{}   // Semaphore bounding concurrent message handlers
+	disconnecting  atomic.Bool     // Guards spawning at most one async disconnect goroutine
 	closeOnce      sync.Once
 	disconnectOnce sync.Once
 }
@@ -91,11 +93,19 @@ func (c *WSClient) ID() string {
 
 // Send marshals and queues a typed message for transmission by the write pump.
 func (c *WSClient) Send(msg IWSMessage) error {
-	buffer, err := json.Marshal(msg)
+	var (
+		buffer []byte
+		err    error
+	)
+	if c.decoder != nil {
+		buffer, err = c.decoder.Encode(msg)
+	} else {
+		buffer, err = json.Marshal(msg)
+	}
 	if err != nil {
 		return fmt.Errorf("websocket client [%s]: message marshal failed: %w", c.id, err)
 	}
-	return c.SendRaw(buffer)
+	return c.sendOwned(buffer)
 }
 
 // SendRaw queues a raw message payload for transmission without blocking or writing concurrently.
@@ -112,13 +122,29 @@ func (c *WSClient) SendRaw(buffer []byte) error {
 	}
 
 	payload := append([]byte(nil), buffer...)
+	return c.sendOwned(payload)
+}
+
+func (c *WSClient) sendOwned(payload []byte) error {
+	if c.conn == nil {
+		return errors.New("websocket client connection is nil")
+	}
+
+	select {
+	case <-c.done:
+		return fmt.Errorf("websocket client [%s]: connection closed", c.id)
+	default:
+	}
+
 	select {
 	case c.send <- payload:
 		return nil
 	case <-c.done:
 		return fmt.Errorf("websocket client [%s]: connection closed", c.id)
 	default:
-		go c.triggerDisconnect()
+		if c.disconnecting.CompareAndSwap(false, true) {
+			go c.triggerDisconnect()
+		}
 		return fmt.Errorf("websocket client [%s]: send buffer full", c.id)
 	}
 }

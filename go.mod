@@ -1,16 +1,13 @@
 module github.com/go-yaaf/yaaf-common-net
 
-go 1.26.0
-
-toolchain go1.26.12
+go 1.26.12
 
 require (
 	github.com/gin-gonic/gin v1.13.0
-	github.com/go-yaaf/yaaf-common v1.2.193
+	github.com/go-yaaf/yaaf-common v1.3.1
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
-	github.com/ip2location/ip2location-io-go v1.6.0
 	github.com/stretchr/testify v1.12.1
 )
 

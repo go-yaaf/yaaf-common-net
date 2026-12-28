@@ -32,7 +32,7 @@ go get -u github.com/go-yaaf/yaaf-common-net
 
 ## REST Server Quick Start
 
-> **Important**: `TokenUtils()` fails closed — `WithSecrets(apiSecret, signingKey)` **must** be called with strings of at least 32 characters before handling authenticated requests, otherwise token/API-key operations panic.
+> **Important**: `TokenUtils()` fails closed — secrets **must** be supplied via `Server.WithSecrets(apiSecret, signingKey)`, `utils.NewTokenUtils(...)`, or `TokenUtils().WithSecrets(...)` (both ≥ 32 bytes; returns `ErrSecretsNotConfigured` / `ErrSecretTooShort` instead of panicking). Keys are derived with HKDF-SHA256. `Server.WithSecrets` creates an isolated per-server `TokenUtilsStruct`, failing closed in middleware and returning validation errors from `Start`.
 
 ```go
 package main
@@ -245,7 +245,7 @@ See [test/server_test.go](./test/server_test.go) and [test/examples_test.go](./t
 
 WebSocket endpoints implement `web.IWSEndpointConfig` (`Group()`, `Path()`, `WSEntries()`). Custom messages embed `web.WSMessageHeader` and implement `Payload() any`; register factories with `web.AddMessageFactory` so `JsonDecoder` decodes incoming frames into your concrete type.
 
-By default, `CheckOrigin` accepts same-host browser requests and non-browser clients (no `Origin` header). Allow additional browser origins explicitly via `web.SetAllowedWSOrigins`.
+By default, `CheckOrigin` accepts same-host browser requests (with non-empty scheme and host) and non-browser clients (no `Origin` header). Allow additional browser origins explicitly per server via `Server.WithAllowedWSOrigins`, per listener via `web.NewListenerWithAllowedOrigins`, or via the fallback `web.SetAllowedWSOrigins`. Use `web.WithWSClientID` / `web.WSClientIDFromContext` for context-supplied client IDs.
 
 ```go
 package main
@@ -312,7 +312,7 @@ func main() {
 ### Token & Crypto Utilities (`utils.TokenUtils`)
 
 ```go
-tu := utils.TokenUtils().WithSecrets(apiSecret, signingKey) // both must be >= 32 bytes
+tu, err := utils.NewTokenUtils(apiSecret, signingKey) // both must be >= 32 bytes; HKDF-SHA256 derived
 
 // JWT tokens (HS256, optional OAuth ClientId and Scope)
 token, err := tu.CreateToken(&model.TokenData{
@@ -364,7 +364,9 @@ desc := pu.GetDescription(443) // description string
 |---|---|
 | `WithAPIVersion(version string)` | Sets the `X-API-VERSION` response header (default `"1.0.0"`). |
 | `WithAppName(appName string)` | Enforces expected app name decoded from `X-API-KEY` when no custom API key validator is set. |
-| `WithSecrets(apiSecret, signingKey string)` | Sets AES and JWT HS256 keys (both ≥ 32 chars). |
+| `WithSecrets(apiSecret, signingKey string)` | Sets instance-scoped HKDF-SHA256 derived AES and JWT HS256 keys (both ≥ 32 bytes; invalid secrets fail closed and error on `Start`). |
+| `WithTokenUtils(tu *utils.TokenUtilsStruct)` | Attaches an explicit `TokenUtilsStruct` instance to this server. |
+| `WithAllowedWSOrigins(origins ...string)` | Sets an instance-scoped WebSocket `Origin` allowlist for this server. |
 | `WithLegacyCTRFallback(enabled bool)` | Enables opt-in fallback to legacy AES-CTR decryption when AES-GCM fails (default `false`). |
 | `WithApiKeyValidator(fn ApiKeyValidatorFunc)` | Sets custom API key ACL validator `(appName, restPath, method) error`. |
 | `WithOAuthValidator(fn OAuthTokenValidatorFunc)` | Sets custom OAuth validator `(td, restPath, method) error` for tokens with non-empty `ClientId`. |

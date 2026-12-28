@@ -17,7 +17,8 @@ import (
 )
 
 func TestRestServerExampleEndpoints(t *testing.T) {
-	tu := utils.TokenUtils().WithSecrets(secret, signing)
+	tu, err := utils.TokenUtils().WithSecrets(secret, signing)
+	require.NoError(t, err)
 
 	apiKey, err := tu.CreateApiKey("rest-server-example")
 	require.NoError(t, err)

@@ -203,7 +203,8 @@ func TestWebSocketOriginPolicy(t *testing.T) {
 }
 
 func TestAuthenticatedWebSocketAndShutdown(t *testing.T) {
-	tu := utils.TokenUtils().WithSecrets(secret, signing)
+	tu, err := utils.NewTokenUtils(secret, signing)
+	require.NoError(t, err)
 	apiKey, err := tu.CreateApiKey("ws-auth-app")
 	require.NoError(t, err)
 
@@ -254,4 +255,107 @@ func TestAuthenticatedWebSocketAndShutdown(t *testing.T) {
 	defer cancel()
 	require.NoError(t, srv.Shutdown(ctx))
 	require.Equal(t, 0, reg.ConnectedClients())
+}
+
+func TestWebSocketNullOriginRejected(t *testing.T) {
+	srv := web.NewWebServer().
+		AddWebSocketEndpoints(&testEchoWSEndpoint{group: "ws-null-origin", path: "/ws/null"})
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	headers := http.Header{}
+	headers.Set("Origin", "null")
+	conn, resp, err := dialWS(t, wsURL(ts.URL, "/ws/null"), headers)
+	require.Error(t, err)
+	require.Nil(t, conn)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+}
+
+func TestWebSocketDuplicateClientIDClosesOldConnection(t *testing.T) {
+	reg := web.NewClientRegistry("ws-dup")
+	listener := web.NewListener(reg, &testEchoWSEndpoint{group: "ws-dup", path: "/ws/dup"})
+	if stopper, ok := reg.(interface{ Stop() }); ok {
+		defer stopper.Stop()
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := web.WithWSClientID(r.Context(), "fixed-client-id")
+		listener.ListenForWSConnections(w, r.WithContext(ctx))
+	}))
+	defer ts.Close()
+
+	c1, _, err := dialWS(t, wsURL(ts.URL, "/ws/dup"), nil)
+	require.NoError(t, err)
+	defer c1.Close()
+
+	require.Eventually(t, func() bool {
+		return reg.ConnectedClients() == 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	c2, _, err := dialWS(t, wsURL(ts.URL, "/ws/dup"), nil)
+	require.NoError(t, err)
+	defer c2.Close()
+
+	// The first connection must be closed when replaced by the second with the same client ID
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, readErr := c1.ReadMessage()
+	require.Error(t, readErr)
+	require.Equal(t, 1, reg.ConnectedClients())
+}
+
+func TestWebSocketPerServerAllowedOrigins(t *testing.T) {
+	srvA := web.NewWebServer().
+		WithAllowedWSOrigins("https://a.example.com").
+		AddWebSocketEndpoints(&testEchoWSEndpoint{group: "ws-iso-a", path: "/ws/a"})
+	srvB := web.NewWebServer().
+		WithAllowedWSOrigins("https://b.example.com").
+		AddWebSocketEndpoints(&testEchoWSEndpoint{group: "ws-iso-b", path: "/ws/b"})
+
+	tsA := httptest.NewServer(srvA.Handler())
+	defer tsA.Close()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srvA.Shutdown(ctx)
+	}()
+
+	tsB := httptest.NewServer(srvB.Handler())
+	defer tsB.Close()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srvB.Shutdown(ctx)
+	}()
+
+	headersA := http.Header{"Origin": []string{"https://a.example.com"}}
+	headersB := http.Header{"Origin": []string{"https://b.example.com"}}
+
+	conn, resp, err := dialWS(t, wsURL(tsA.URL, "/ws/a"), headersA)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+	_ = conn.Close()
+
+	conn, resp, err = dialWS(t, wsURL(tsA.URL, "/ws/a"), headersB)
+	require.Error(t, err)
+	require.Nil(t, conn)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	conn, resp, err = dialWS(t, wsURL(tsB.URL, "/ws/b"), headersB)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+	_ = conn.Close()
+
+	conn, resp, err = dialWS(t, wsURL(tsB.URL, "/ws/b"), headersA)
+	require.Error(t, err)
+	require.Nil(t, conn)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
 }

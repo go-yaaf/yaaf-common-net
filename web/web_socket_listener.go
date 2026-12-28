@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,15 +15,28 @@ import (
 
 const defaultMaxWSClients = 10000
 
-// allowedWSOrigins is the explicit allowlist of browser Origins permitted to open
-// a WebSocket connection. When empty, only same-host and non-browser (no Origin
-// header) connections are accepted. Use SetAllowedWSOrigins to configure it.
+type wsClientIDContextKey struct{}
+
+// WithWSClientID returns a copy of ctx carrying the WebSocket client ID used by WSListener.
+func WithWSClientID(ctx context.Context, clientID string) context.Context {
+	return context.WithValue(ctx, wsClientIDContextKey{}, clientID)
+}
+
+// WSClientIDFromContext extracts the WebSocket client ID set by WithWSClientID.
+func WSClientIDFromContext(ctx context.Context) (string, bool) {
+	val, ok := ctx.Value(wsClientIDContextKey{}).(string)
+	return val, ok && val != ""
+}
+
+// allowedWSOrigins is the package-level fallback allowlist of browser Origins permitted to open
+// a WebSocket connection for listeners created without per-server or per-listener origins.
+// Prefer Server.WithAllowedWSOrigins or NewListenerWithAllowedOrigins for isolated configuration.
 var (
 	allowedWSOriginsMu sync.RWMutex
 	allowedWSOrigins   []string
 )
 
-// SetAllowedWSOrigins configures the WebSocket Origin allowlist (exact matches,
+// SetAllowedWSOrigins configures the fallback WebSocket Origin allowlist (exact matches,
 // e.g. "https://app.example.com"). This prevents Cross-Site WebSocket Hijacking.
 func SetAllowedWSOrigins(origins ...string) {
 	allowedWSOriginsMu.Lock()
@@ -30,8 +44,14 @@ func SetAllowedWSOrigins(origins ...string) {
 	allowedWSOriginsMu.Unlock()
 }
 
-// checkWSOrigin enforces the WebSocket Origin policy.
+// checkWSOrigin enforces the fallback package-level WebSocket Origin policy.
 func checkWSOrigin(r *http.Request) bool {
+	return checkWSOriginWith(r, nil)
+}
+
+// checkWSOriginWith enforces the WebSocket Origin policy using originsFn when it returns
+// a non-empty allowlist, falling back to the package-level allowlist otherwise.
+func checkWSOriginWith(r *http.Request, originsFn func() []string) bool {
 	origin := r.Header.Get("Origin")
 
 	// Non-browser clients (native apps, server-to-server) send no Origin header.
@@ -44,12 +64,23 @@ func checkWSOrigin(r *http.Request) bool {
 		return false
 	}
 
-	// Same-host requests are always allowed.
-	if strings.EqualFold(u.Host, r.Host) {
+	// Same-host requests are always allowed when the origin has a valid scheme and non-empty host.
+	if u.Scheme != "" && u.Host != "" && strings.EqualFold(u.Host, r.Host) {
 		return true
 	}
 
-	// Otherwise the Origin must be explicitly allowlisted.
+	if originsFn != nil {
+		if list := originsFn(); len(list) > 0 {
+			for _, allowed := range list {
+				if strings.EqualFold(origin, allowed) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+
+	// Otherwise the Origin must be explicitly allowlisted in the package-level fallback.
 	allowedWSOriginsMu.RLock()
 	defer allowedWSOriginsMu.RUnlock()
 	for _, allowed := range allowedWSOrigins {
@@ -60,27 +91,41 @@ func checkWSOrigin(r *http.Request) bool {
 	return false
 }
 
-var upgrader = websocket.Upgrader{
-	ReadBufferSize:    4096,
-	WriteBufferSize:   4096,
-	EnableCompression: false, // gorilla's read limit applies to compressed bytes, enabling decompression bombs
-	CheckOrigin:       checkWSOrigin,
-}
-
 // WSListener accepts HTTP upgrade requests and creates WSClient instances backed by a registry.
 type WSListener struct {
 	registry IWSClientRegistry
 	decoder  IMessageDecoder
 	handlers map[int]WSEntry
+	upgrader websocket.Upgrader
 }
 
 // NewListener creates a WSListener and indexes endpoint handlers by OpCode.
 func NewListener(registry IWSClientRegistry, cfg IWSEndpointConfig) *WSListener {
+	return newListenerWithOriginProvider(registry, cfg, nil)
+}
+
+// NewListenerWithAllowedOrigins creates a WSListener with an explicit, listener-scoped Origin allowlist.
+func NewListenerWithAllowedOrigins(registry IWSClientRegistry, cfg IWSEndpointConfig, origins ...string) *WSListener {
+	copied := append([]string(nil), origins...)
+	return newListenerWithOriginProvider(registry, cfg, func() []string {
+		return copied
+	})
+}
+
+func newListenerWithOriginProvider(registry IWSClientRegistry, cfg IWSEndpointConfig, originsFn func() []string) *WSListener {
 	entries := cfg.WSEntries()
 	wsh := &WSListener{
 		registry: registry,
 		decoder:  NewJsonDecoder(),
 		handlers: make(map[int]WSEntry, len(entries)),
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:    4096,
+			WriteBufferSize:   4096,
+			EnableCompression: false, // gorilla's read limit applies to compressed bytes, enabling decompression bombs
+			CheckOrigin: func(r *http.Request) bool {
+				return checkWSOriginWith(r, originsFn)
+			},
+		},
 	}
 
 	for _, handlerEntry := range entries {
@@ -99,15 +144,15 @@ func (h *WSListener) ListenForWSConnections(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	conn, err := upgrader.Upgrade(w, r, nil)
+	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		logger.Error("error upgrading connection from %s to WebSocket: %s", r.RemoteAddr, err.Error())
 		return
 	}
 
-	clientId := uuid.New().String()
-	if val, ok := r.Context().Value("clientId").(string); ok && val != "" {
-		clientId = val
+	clientId, ok := WSClientIDFromContext(r.Context())
+	if !ok {
+		clientId = uuid.New().String()
 	}
 
 	conn.EnableWriteCompression(false)

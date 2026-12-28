@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -87,7 +88,8 @@ func (e *testRootOAuthEndpoint) RestEntries() []web.RestEntry {
 
 func newTestServer(t *testing.T) (*web.Server, string, string, string) {
 	t.Helper()
-	tu := utils.TokenUtils().WithSecrets(secret, signing)
+	tu, err := utils.NewTokenUtils(secret, signing)
+	require.NoError(t, err)
 
 	apiKey, err := tu.CreateApiKey("test-app")
 	require.NoError(t, err)
@@ -200,7 +202,8 @@ func TestServerSkipPathPrefixAndRootSafety(t *testing.T) {
 }
 
 func TestServerCustomApiKeyAndOAuthValidators(t *testing.T) {
-	tu := utils.TokenUtils().WithSecrets(secret, signing)
+	tu, err := utils.NewTokenUtils(secret, signing)
+	require.NoError(t, err)
 	apiKey, err := tu.CreateApiKey("partner-app")
 	require.NoError(t, err)
 
@@ -387,7 +390,8 @@ func TestServerWhitelistSuffixBlockedAndJSONAuthErrors(t *testing.T) {
 }
 
 func TestServerBaseEndpointHelpersAndNonExpiringToken(t *testing.T) {
-	tu := utils.TokenUtils().WithSecrets(secret, signing)
+	tu, err := utils.NewTokenUtils(secret, signing)
+	require.NoError(t, err)
 	apiKey, err := tu.CreateApiKey("helpers-app")
 	require.NoError(t, err)
 
@@ -622,7 +626,8 @@ func (e *testHubEndpoint) RestEntries() []web.RestEntry {
 }
 
 func TestServerTokenValidatorAndSessionLifetime(t *testing.T) {
-	tu := utils.TokenUtils().WithSecrets(secret, signing)
+	tu, err := utils.NewTokenUtils(secret, signing)
+	require.NoError(t, err)
 	apiKey, err := tu.CreateApiKey("test-app")
 	require.NoError(t, err)
 
@@ -671,12 +676,10 @@ func TestServerTokenValidatorAndSessionLifetime(t *testing.T) {
 }
 
 func TestServerLegacyCTRFallbackRequiresAppCheck(t *testing.T) {
-	utils.TokenUtils().WithSecrets(secret, signing)
 	srv := web.NewWebServer().
 		WithSecrets(secret, signing).
 		WithLegacyCTRFallback(true).
 		AddRESTEndpoints(&testItemsEndpoint{})
-	defer utils.TokenUtils().WithLegacyCTRFallback(false)
 
 	// Any hex string decrypts under CTR; without WithAppName/validator it must be rejected
 	w := performReq(srv.Handler(), http.MethodGet, "/v1/items/skip-token", map[string]string{
@@ -705,4 +708,175 @@ func TestServerDefaultBodyLimit(t *testing.T) {
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestServerSPAFallbackRejectsNonGetHeadAndCaseInsensitiveAPI(t *testing.T) {
+	srv, _, _, _ := newTestServer(t)
+
+	tmpDir := t.TempDir()
+	indexFile := filepath.Join(tmpDir, "index.html")
+	require.NoError(t, os.WriteFile(indexFile, []byte("<html>spa-shell</html>"), 0o600))
+	srv.AddNFallbackPath(indexFile)
+
+	// HEAD allowed for SPA fallback
+	w := performReq(srv.Handler(), http.MethodHead, "/dashboard/flights", nil)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// Non-GET/HEAD returns 404
+	w = performReq(srv.Handler(), http.MethodPost, "/dashboard/flights", nil)
+	require.Equal(t, http.StatusNotFound, w.Code)
+
+	// Mixed-case API prefix still returns 404 (not SPA shell)
+	w = performReq(srv.Handler(), http.MethodGet, "/V1/items/unknown/nested", nil)
+	require.Equal(t, http.StatusNotFound, w.Code)
+}
+
+func TestServerReverseProxyRejectsNonHTTPScheme(t *testing.T) {
+	srv := web.NewWebServer().
+		WithReverseProxy("/proxy/*path", "file:///etc/passwd", nil)
+	require.Error(t, srv.Start(0))
+}
+
+func TestServerConcurrentNewWebServerAndRequestsRaceFree(t *testing.T) {
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			srv := web.NewWebServer().WithAPIVersion("1.0.0")
+			srv.Engine().GET("/ping", func(c *gin.Context) { c.Status(http.StatusOK) })
+			var inner sync.WaitGroup
+			inner.Add(2)
+			go func() {
+				defer inner.Done()
+				for range 10 {
+					srv.WithSkipPath("/ping", web.TOKEN).WithMaxBodyBytes(1024)
+				}
+			}()
+			go func() {
+				defer inner.Done()
+				for range 10 {
+					w := performReq(srv.Handler(), http.MethodGet, "/ping", nil)
+					require.Equal(t, http.StatusOK, w.Code)
+				}
+			}()
+			inner.Wait()
+		}()
+	}
+	wg.Wait()
+}
+
+func TestServerCaseInsensitiveBearerToken(t *testing.T) {
+	srv, apiKey, userToken, _ := newTestServer(t)
+	w := performReq(srv.Handler(), http.MethodGet, "/v1/items/42", map[string]string{
+		"X-API-KEY":     apiKey,
+		"Authorization": "bearer " + userToken,
+	})
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"subject":"user-1"`)
+}
+
+func TestServerCORSVaryOriginAndCanonicalHeaders(t *testing.T) {
+	srv, _, _, _ := newTestServer(t)
+	srv.WithAllowedOrigins("https://app.example.com").
+		WithHeader("access-control-allow-methods", "GET,POST")
+
+	w := performReq(srv.Handler(), http.MethodOptions, "/v1/items/42", map[string]string{
+		"Origin": "https://evil.example.com",
+	})
+	require.Equal(t, http.StatusNoContent, w.Code)
+	require.Equal(t, "Origin", w.Header().Get("Vary"))
+	require.Equal(t, "GET,POST", w.Header().Get("Access-Control-Allow-Methods"))
+}
+
+func TestNewEntitiesResponseEdgeCases(t *testing.T) {
+	r := web.NewEntitiesResponse[entity.Entity](nil, 1, 0, 5)
+	require.Equal(t, 1, r.Size)
+	require.Equal(t, 5, r.Pages)
+
+	r = web.NewEntitiesResponse[entity.Entity](nil, 1, -10, 5)
+	require.Equal(t, 1, r.Size)
+	require.Equal(t, 5, r.Pages)
+
+	r = web.NewEntitiesResponse[entity.Entity](nil, 1, 10, 0)
+	require.Equal(t, 0, r.Pages)
+
+	r = web.NewEntitiesResponse[entity.Entity](nil, 1, 10, -3)
+	require.Equal(t, 0, r.Pages)
+
+	r = web.NewEntitiesResponse[entity.Entity](nil, 1, 10, 20)
+	require.Equal(t, 2, r.Pages)
+
+	r = web.NewEntitiesResponse[entity.Entity](nil, 1, 10, 21)
+	require.Equal(t, 3, r.Pages)
+}
+
+func TestServerIsolatedPerInstanceSecrets(t *testing.T) {
+	secretA := "server-a-api-secret-at-least-32-bytes-long!"
+	signA := "server-a-jwt-signing-at-least-32-bytes-long"
+	secretB := "server-b-api-secret-at-least-32-bytes-long!"
+	signB := "server-b-jwt-signing-at-least-32-bytes-long"
+
+	srvA := web.NewWebServer().WithSecrets(secretA, signA).WithAppName("app-a").AddRESTEndpoints(&testItemsEndpoint{})
+	srvB := web.NewWebServer().WithSecrets(secretB, signB).WithAppName("app-b").AddRESTEndpoints(&testItemsEndpoint{})
+
+	keyA, err := srvA.TokenUtils().CreateApiKey("app-a")
+	require.NoError(t, err)
+	tokA, err := srvA.TokenUtils().CreateToken(&model.TokenData{SubjectId: "alice", SubjectRole: 1})
+	require.NoError(t, err)
+
+	keyB, err := srvB.TokenUtils().CreateApiKey("app-b")
+	require.NoError(t, err)
+	tokB, err := srvB.TokenUtils().CreateToken(&model.TokenData{SubjectId: "bob", SubjectRole: 1})
+	require.NoError(t, err)
+
+	// Each server accepts its own credentials
+	w := performReq(srvA.Handler(), http.MethodGet, "/v1/items/1", map[string]string{"X-API-KEY": keyA, "X-ACCESS-TOKEN": tokA})
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"subject":"alice"`)
+
+	w = performReq(srvB.Handler(), http.MethodGet, "/v1/items/1", map[string]string{"X-API-KEY": keyB, "X-ACCESS-TOKEN": tokB})
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"subject":"bob"`)
+
+	// Cross-server API key and token are rejected
+	w = performReq(srvA.Handler(), http.MethodGet, "/v1/items/1", map[string]string{"X-API-KEY": keyB, "X-ACCESS-TOKEN": tokA})
+	require.Equal(t, http.StatusForbidden, w.Code)
+	w = performReq(srvA.Handler(), http.MethodGet, "/v1/items/1", map[string]string{"X-API-KEY": keyA, "X-ACCESS-TOKEN": tokB})
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+
+	// Invalid secrets fail closed on Handler() and return error from Start(0) without panicking
+	badSrv := web.NewWebServer().WithSecrets("short", "short").AddRESTEndpoints(&testItemsEndpoint{})
+	w = performReq(badSrv.Handler(), http.MethodGet, "/v1/items/1", map[string]string{"X-API-KEY": keyA, "X-ACCESS-TOKEN": tokA})
+	require.Equal(t, http.StatusForbidden, w.Code)
+	err = badSrv.Start(0)
+	require.ErrorIs(t, err, utils.ErrSecretTooShort)
+}
+
+func TestServerResolveRemoteIpRespectsTrustedProxies(t *testing.T) {
+	var ep web.BaseEndPoint
+	srv := web.NewWebServer()
+	srv.Engine().GET("/ip", func(c *gin.Context) {
+		c.String(http.StatusOK, ep.ResolveRemoteIp(c))
+	})
+
+	// Untrusted proxy: spoofed X-Forwarded-For is ignored
+	req := httptest.NewRequest(http.MethodGet, "/ip", nil)
+	req.RemoteAddr = "198.51.100.10:1234"
+	req.Header.Set("X-Forwarded-For", "203.0.113.99")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	require.Equal(t, "198.51.100.10", w.Body.String())
+
+	// Trusted proxy: X-Forwarded-For is honored
+	srv.WithTrustedProxies([]string{"198.51.100.10"})
+	w = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	require.Equal(t, "203.0.113.99", w.Body.String())
+}
+
+func TestNewEntitiesRequest(t *testing.T) {
+	req := web.NewEntitiesRequest[entity.Entity](nil)
+	require.NotNil(t, req)
+	require.Nil(t, req.List)
 }

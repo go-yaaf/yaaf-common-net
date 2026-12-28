@@ -17,7 +17,7 @@ import (
 	"github.com/go-yaaf/yaaf-common/entity"
 	"github.com/go-yaaf/yaaf-common/logger"
 
-	. "github.com/go-yaaf/yaaf-common-net/model"
+	"github.com/go-yaaf/yaaf-common-net/model"
 	"github.com/go-yaaf/yaaf-common-net/utils"
 )
 
@@ -27,24 +27,44 @@ var whiteList = []string{
 }
 
 var sensitiveQueryParams = map[string]struct{}{
-	"token":        {},
-	"access_token": {},
-	"api_key":      {},
-	"apikey":       {},
-	"secret":       {},
+	"token":         {},
+	"access_token":  {},
+	"refresh_token": {},
+	"api_key":       {},
+	"apikey":        {},
+	"secret":        {},
+	"client_secret": {},
+	"password":      {},
+	"authorization": {},
+}
+
+type httpHeaderPair struct {
+	key   string
+	value string
+}
+
+var defaultCORSHeaders = []httpHeaderPair{
+	{key: "Access-Control-Allow-Methods", value: "GET,POST,PUT,PATCH,DELETE,OPTIONS,HEAD"},
+	{key: "Access-Control-Allow-Headers", value: "Origin, Content-Type, Accept, Cache-Control, Authorization, X-API-KEY, X-ACCESS-TOKEN, X-TIMEZONE, X-TIMEZONE-OFFSET, X-Requested-With"},
+	{key: "Access-Control-Expose-Headers", value: "X-API-KEY, X-ACCESS-TOKEN, X-TIMEZONE, X-TIMEZONE-OFFSET, Content-Disposition, Content-Filename"},
+	{key: "Access-Control-Max-Age", value: "86400"},
 }
 
 // region REST server structure and factory method ---------------------------------------------------------------------
-var serverInst *Server = nil
+var (
+	ginModeOnce  sync.Once
+	serverInstMu sync.Mutex
+	serverInst   *Server
+)
 
 // ApiKeyValidatorFunc validates an API key's application name against the normalized request path and HTTP method.
 type ApiKeyValidatorFunc func(appName, restPath, method string) error
 
 // OAuthTokenValidatorFunc validates an OAuth access token (non-empty ClientId) against the normalized request path and HTTP method.
-type OAuthTokenValidatorFunc func(td *TokenData, restPath, method string) error
+type OAuthTokenValidatorFunc func(td *model.TokenData, restPath, method string) error
 
 // TokenValidatorFunc validates parsed access token data (e.g. subject status or revocation) on every authenticated request.
-type TokenValidatorFunc func(td *TokenData) error
+type TokenValidatorFunc func(td *model.TokenData) error
 
 const (
 	defaultReadTimeout        = 60 * time.Second
@@ -83,7 +103,11 @@ type Server struct {
 	skipPrefixes       map[string]int               // Path prefix skip validation flags
 	pathPrefixStrip    string                       // Optional leading prefix stripped before ACL/skip-prefix matching
 	allowedOrigins     []string                     // Explicit CORS allowed origins (defaults to localhost dev origins when empty)
+	allowedWSOrigins   []string                     // Instance-scoped WebSocket Origin allowlist
 	headers            map[string]string            // Custom headers
+	tokenUtils         *utils.TokenUtilsStruct      // Instance-scoped token/API-key crypto (falls back to utils.TokenUtils() if unset)
+	secretsErr         error                        // Deferred validation error from WithSecrets (reported by Start; fails closed in middleware)
+	legacyCTRFallback  bool                         // Instance-scoped legacy CTR fallback setting
 	apiKeyValidatorFn  ApiKeyValidatorFunc          // Optional custom API key ACL validator
 	oauthValidatorFn   OAuthTokenValidatorFunc      // Optional custom OAuth token validator
 	tokenValidatorFn   TokenValidatorFunc           // Optional custom access token validator
@@ -92,7 +116,9 @@ type Server struct {
 
 // NewWebServer creates a new Server with CORS, redacted access logging, panic recovery, and API version headers.
 func NewWebServer() *Server {
-	gin.SetMode(gin.ReleaseMode)
+	ginModeOnce.Do(func() {
+		gin.SetMode(gin.ReleaseMode)
+	})
 	engine := gin.New()
 	// Trust no proxies until WithTrustedProxies is called, so ClientIP() is not spoofable via Handler().
 	_ = engine.SetTrustedProxies(nil)
@@ -116,59 +142,140 @@ func NewWebServer() *Server {
 		gin.CustomRecovery(customRecovery),
 		server.corsMiddleware(),
 		server.apiVersion(),
+		server.attachTokenUtils(),
 		server.maxBodyLimiter(),
 	)
 
+	serverInstMu.Lock()
 	serverInst = server
-	return serverInst
+	serverInstMu.Unlock()
+	return server
 }
 
 // WithAppName sets the application name to check after parsing the API Key.
 func (s *Server) WithAppName(appName string) *Server {
+	s.mu.Lock()
 	s.appName = appName
+	s.mu.Unlock()
 	return s
 }
 
 // WithAPIVersion sets the API version injected into the X-API-VERSION response header.
 func (s *Server) WithAPIVersion(version string) *Server {
+	s.mu.Lock()
 	s.version = version
+	s.mu.Unlock()
 	return s
 }
 
-// WithSecrets sets the token encryption and JWT signing secrets (both >= 32 characters).
+// WithSecrets configures instance-scoped HKDF-SHA256 derived token encryption and JWT signing keys
+// (both >= 32 bytes). Validation errors are returned by Start and fail closed in auth middleware.
 func (s *Server) WithSecrets(apiSecret, signingKey string) *Server {
-	utils.TokenUtils().WithSecrets(apiSecret, signingKey)
+	tu, err := utils.NewTokenUtils(apiSecret, signingKey)
+	s.mu.Lock()
+	if err != nil {
+		s.tokenUtils = nil
+		s.secretsErr = err
+	} else {
+		tu.WithLegacyCTRFallback(s.legacyCTRFallback)
+		s.tokenUtils = tu
+		s.secretsErr = nil
+	}
+	s.mu.Unlock()
 	return s
 }
 
-// WithLegacyCTRFallback enables or disables opt-in fallback to legacy AES-CTR API key decryption.
-func (s *Server) WithLegacyCTRFallback(enabled bool) *Server {
-	utils.TokenUtils().WithLegacyCTRFallback(enabled)
+// WithTokenUtils attaches an explicit TokenUtilsStruct instance to this Server.
+func (s *Server) WithTokenUtils(tu *utils.TokenUtilsStruct) *Server {
+	s.mu.Lock()
+	s.tokenUtils = tu
+	s.secretsErr = nil
+	s.mu.Unlock()
 	return s
+}
+
+// TokenUtils returns this Server's configured TokenUtilsStruct, or the shared singleton if unset.
+func (s *Server) TokenUtils() *utils.TokenUtilsStruct {
+	s.mu.RLock()
+	tu := s.tokenUtils
+	s.mu.RUnlock()
+	if tu != nil {
+		return tu
+	}
+	return utils.TokenUtils()
+}
+
+// WithLegacyCTRFallback enables or disables opt-in fallback to legacy AES-CTR API key decryption
+// on this Server's TokenUtils instance (or the shared singleton if no instance secrets are set).
+func (s *Server) WithLegacyCTRFallback(enabled bool) *Server {
+	s.mu.Lock()
+	s.legacyCTRFallback = enabled
+	tu := s.tokenUtils
+	secretsErr := s.secretsErr
+	s.mu.Unlock()
+	if tu != nil {
+		tu.WithLegacyCTRFallback(enabled)
+	} else if secretsErr == nil {
+		utils.TokenUtils().WithLegacyCTRFallback(enabled)
+	}
+	return s
+}
+
+// WithAllowedWSOrigins sets an explicit, instance-scoped WebSocket Origin allowlist for this Server.
+func (s *Server) WithAllowedWSOrigins(origins ...string) *Server {
+	s.mu.Lock()
+	s.allowedWSOrigins = append([]string(nil), origins...)
+	s.mu.Unlock()
+	return s
+}
+
+func (s *Server) resolveTokenUtilsLocked() (*utils.TokenUtilsStruct, error) {
+	if s.secretsErr != nil {
+		return nil, s.secretsErr
+	}
+	if s.tokenUtils != nil {
+		return s.tokenUtils, nil
+	}
+	return utils.TokenUtils(), nil
+}
+
+func (s *Server) snapshotAllowedWSOrigins() []string {
+	s.mu.RLock()
+	origins := append([]string(nil), s.allowedWSOrigins...)
+	s.mu.RUnlock()
+	return origins
 }
 
 // WithApiKeyValidator sets a custom API key validator callback for ACL enforcement.
 func (s *Server) WithApiKeyValidator(fn ApiKeyValidatorFunc) *Server {
+	s.mu.Lock()
 	s.apiKeyValidatorFn = fn
+	s.mu.Unlock()
 	return s
 }
 
 // WithOAuthValidator sets a custom OAuth access token validator callback.
 func (s *Server) WithOAuthValidator(fn OAuthTokenValidatorFunc) *Server {
+	s.mu.Lock()
 	s.oauthValidatorFn = fn
+	s.mu.Unlock()
 	return s
 }
 
 // WithTokenValidator sets a custom access token validator (e.g. reject disabled subjects or revoked tokens).
 func (s *Server) WithTokenValidator(fn TokenValidatorFunc) *Server {
+	s.mu.Lock()
 	s.tokenValidatorFn = fn
+	s.mu.Unlock()
 	return s
 }
 
 // WithMaxSessionLifetime caps how long first-party tokens keep being renewed after first issue
 // (default 24h). Zero disables the cap.
 func (s *Server) WithMaxSessionLifetime(d time.Duration) *Server {
+	s.mu.Lock()
 	s.maxSessionLifetime = d
+	s.mu.Unlock()
 	return s
 }
 
@@ -176,46 +283,59 @@ func (s *Server) WithMaxSessionLifetime(d time.Duration) *Server {
 // A prefix of "/" or "" matches only the exact root path to prevent bypassing auth globally.
 // A prefix without a trailing slash matches only at a path segment boundary ("/oauth" matches "/oauth/x", not "/oauthx").
 func (s *Server) WithSkipPath(pathPrefix string, skipFlag int) *Server {
+	s.mu.Lock()
 	s.skipPrefixes[strings.ToLower(pathPrefix)] = skipFlag
+	s.mu.Unlock()
 	return s
 }
 
 // WithPathPrefixStrip sets an optional leading path prefix (e.g. "/v1/") stripped before
 // ACL validation and skip-prefix matching.
 func (s *Server) WithPathPrefixStrip(prefix string) *Server {
+	s.mu.Lock()
 	s.pathPrefixStrip = strings.ToLower(prefix)
+	s.mu.Unlock()
 	return s
 }
 
 // WithAllowedOrigins sets explicit CORS allowed origins.
 // When empty, only localhost development origins (4200, 3000) are reflected.
 func (s *Server) WithAllowedOrigins(origins ...string) *Server {
+	s.mu.Lock()
 	s.allowedOrigins = append([]string(nil), origins...)
+	s.mu.Unlock()
 	return s
 }
 
 // WithTimeouts configures HTTP server ReadTimeout (default 60s), WriteTimeout, and IdleTimeout.
 // A zero WriteTimeout disables the write deadline (recommended when serving SSE/WebSockets).
 func (s *Server) WithTimeouts(readTimeout, writeTimeout, idleTimeout time.Duration) *Server {
+	s.mu.Lock()
 	s.readTimeout = readTimeout
 	s.writeTimeout = writeTimeout
 	if idleTimeout > 0 {
 		s.idleTimeout = idleTimeout
 	}
+	s.mu.Unlock()
 	return s
 }
 
 // WithMaxBodyBytes caps request body size via http.MaxBytesReader (default 10 MiB). Zero or negative disables the cap.
 func (s *Server) WithMaxBodyBytes(maxBytes int64) *Server {
+	s.mu.Lock()
 	s.maxBodyBytes = maxBytes
+	s.mu.Unlock()
 	return s
 }
 
 // WithTrustedProxies configures trusted proxy CIDRs/IPs on the Gin engine.
 // Invalid entries are reported as an error by Start.
 func (s *Server) WithTrustedProxies(proxies []string) *Server {
-	s.trustedProxies = append([]string(nil), proxies...)
-	_ = s.engine.SetTrustedProxies(s.trustedProxies)
+	copied := append([]string(nil), proxies...)
+	s.mu.Lock()
+	s.trustedProxies = copied
+	s.mu.Unlock()
+	_ = s.engine.SetTrustedProxies(copied)
 	return s
 }
 
@@ -248,13 +368,17 @@ func (s *Server) Handler() http.Handler {
 
 // WithHeader overrides HTTP headers for CORS manipulation.
 func (s *Server) WithHeader(header, value string) *Server {
-	s.headers[header] = value
+	s.mu.Lock()
+	s.headers[http.CanonicalHeaderKey(header)] = value
+	s.mu.Unlock()
 	return s
 }
 
 // WithHtmlTemplates sets the global HTML templates glob pattern loaded in Start.
 func (s *Server) WithHtmlTemplates(pattern string) *Server {
+	s.mu.Lock()
 	s.templatesPath = pattern
+	s.mu.Unlock()
 	return s
 }
 
@@ -264,16 +388,18 @@ func (s *Server) WithReverseProxy(proxyPath string, target string, headers map[s
 	for k, v := range headers {
 		hdrCopy[k] = v
 	}
+	s.mu.Lock()
 	s.proxies = append(s.proxies, reverseProxyConfig{
 		path:    proxyPath,
 		target:  target,
 		headers: hdrCopy,
 	})
+	s.mu.Unlock()
 	return s
 }
 
-func (s *Server) recordAPIPrefix(base string) {
-	cleaned := strings.TrimRight(base, "/")
+func (s *Server) recordAPIPrefixLocked(base string) {
+	cleaned := strings.ToLower(strings.TrimRight(base, "/"))
 	if cleaned == "" {
 		return
 	}
@@ -285,13 +411,12 @@ func (s *Server) recordAPIPrefix(base string) {
 	s.apiPrefixes = append(s.apiPrefixes, cleaned)
 }
 
-// normalizeRestPath lowercases rawPath and strips the configured path prefix if present.
-func (s *Server) normalizeRestPath(rawPath string) string {
-	restPath := strings.ToLower(rawPath)
-	if len(s.pathPrefixStrip) > 0 && strings.HasPrefix(restPath, s.pathPrefixStrip) {
-		restPath = strings.Replace(restPath, s.pathPrefixStrip, "/", 1)
+// normalizeRestPathLocked strips the configured path prefix if present from an already-lowercased path.
+func (s *Server) normalizeRestPathLocked(lowerPath string) string {
+	if len(s.pathPrefixStrip) > 0 && strings.HasPrefix(lowerPath, s.pathPrefixStrip) {
+		return "/" + lowerPath[len(s.pathPrefixStrip):]
 	}
-	return restPath
+	return lowerPath
 }
 
 // matchSkipPrefix reports whether candidate matches prefix.
@@ -307,20 +432,28 @@ func matchSkipPrefix(candidate, prefix string) bool {
 	return strings.HasSuffix(prefix, "/") || len(candidate) == len(prefix) || candidate[len(prefix)] == '/'
 }
 
-// hasDotSegment reports whether p contains "." or ".." segments, which a wrapped handler
+// hasDotSegment reports whether p contains ".", "..", or backslash segments, which a wrapped handler
 // (e.g. http.FileServer) may resolve to a path outside the matched skip prefix.
 func hasDotSegment(p string) bool {
-	for _, seg := range strings.Split(p, "/") {
-		if seg == "." || seg == ".." {
+	start := 0
+	for i := 0; i <= len(p); i++ {
+		if i < len(p) && p[i] == '\\' {
 			return true
+		}
+		if i == len(p) || p[i] == '/' {
+			seg := p[start:i]
+			if seg == "." || seg == ".." {
+				return true
+			}
+			start = i + 1
 		}
 	}
 	return false
 }
 
-// lookupEntry resolves a RestEntry in O(1) using Gin's matched fullPath when available,
-// falling back to linear exact/template scan when fullPath is empty.
-func (s *Server) lookupEntry(method, fullPath, rawPath string) (RestEntry, bool) {
+// lookupEntryLocked resolves a RestEntry in O(1) using Gin's matched fullPath when available,
+// falling back to linear exact/template scan when fullPath is empty. Caller must hold s.mu (read or write).
+func (s *Server) lookupEntryLocked(method, fullPath, lowerPath string) (RestEntry, bool) {
 	if fullPath != "" {
 		key := strings.ToLower(method + " " + fullPath)
 		if entry, ok := s.entries[key]; ok {
@@ -328,18 +461,16 @@ func (s *Server) lookupEntry(method, fullPath, rawPath string) (RestEntry, bool)
 		}
 	}
 
-	lowerPath := strings.ToLower(rawPath)
-
 	// First pass: static paths
 	for k, v := range s.entries {
 		if v.Method != method {
 			continue
 		}
-		parts := strings.Fields(k)
-		if len(parts) < 2 || strings.Contains(parts[1], ":") {
+		_, entryPath, ok := strings.Cut(k, " ")
+		if !ok || strings.ContainsRune(entryPath, ':') {
 			continue
 		}
-		if s.matchExactPath(parts[1], lowerPath) {
+		if s.matchExactPath(entryPath, lowerPath) {
 			return v, true
 		}
 	}
@@ -349,11 +480,11 @@ func (s *Server) lookupEntry(method, fullPath, rawPath string) (RestEntry, bool)
 		if v.Method != method {
 			continue
 		}
-		parts := strings.Fields(k)
-		if len(parts) < 2 || !strings.Contains(parts[1], ":") {
+		_, entryPath, ok := strings.Cut(k, " ")
+		if !ok || !strings.ContainsRune(entryPath, ':') {
 			continue
 		}
-		if s.matchTemplatePath(parts[1], lowerPath) {
+		if s.matchTemplatePath(entryPath, lowerPath) {
 			return v, true
 		}
 	}
@@ -361,41 +492,44 @@ func (s *Server) lookupEntry(method, fullPath, rawPath string) (RestEntry, bool)
 	return RestEntry{}, false
 }
 
-// getEntrySkipFlag returns the matched entry's Skip flag OR'd with skipList and skipPrefixes matches.
-// Paths containing dot segments never skip validation.
-func (s *Server) getEntrySkipFlag(method, fullPath, rawPath string) int {
+// getEntrySkipFlagLocked returns the matched entry's Skip flag OR'd with skipList and skipPrefixes matches.
+// Paths containing dot or backslash segments never skip validation. Caller must hold s.mu (read or write).
+func (s *Server) getEntrySkipFlagLocked(method, fullPath, rawPath, lowerPath, normalizedPath string) int {
 	if hasDotSegment(rawPath) {
 		return 0
 	}
 
-	lowerPath := strings.ToLower(rawPath)
-	normalizedPath := s.normalizeRestPath(rawPath)
-	lowerMethod := strings.ToLower(method)
 	flag := 0
-
-	if entry, ok := s.lookupEntry(method, fullPath, rawPath); ok {
+	if entry, ok := s.lookupEntryLocked(method, fullPath, lowerPath); ok {
 		flag |= entry.Skip
 	}
 
-	if f, ok := s.skipList[lowerMethod+" "+lowerPath]; ok {
-		flag |= f
-	}
-	if f, ok := s.skipList[lowerMethod+" "+normalizedPath]; ok {
-		flag |= f
+	if len(s.skipList) > 0 {
+		lowerMethod := strings.ToLower(method)
+		if f, ok := s.skipList[lowerMethod+" "+lowerPath]; ok {
+			flag |= f
+		}
+		if normalizedPath != lowerPath {
+			if f, ok := s.skipList[lowerMethod+" "+normalizedPath]; ok {
+				flag |= f
+			}
+		}
 	}
 
-	for prefix, f := range s.skipPrefixes {
-		if matchSkipPrefix(lowerPath, prefix) || matchSkipPrefix(normalizedPath, prefix) {
-			flag |= f
+	if len(s.skipPrefixes) > 0 {
+		for prefix, f := range s.skipPrefixes {
+			if matchSkipPrefix(lowerPath, prefix) || matchSkipPrefix(normalizedPath, prefix) {
+				flag |= f
+			}
 		}
 	}
 
 	return flag
 }
 
-// getEntryRoleFlag returns the Role bitmask for the matched route entry.
-func (s *Server) getEntryRoleFlag(method, fullPath, rawPath string) int {
-	if entry, ok := s.lookupEntry(method, fullPath, rawPath); ok {
+// getEntryRoleFlagLocked returns the Role bitmask for the matched route entry. Caller must hold s.mu (read or write).
+func (s *Server) getEntryRoleFlagLocked(method, fullPath, lowerPath string) int {
+	if entry, ok := s.lookupEntryLocked(method, fullPath, lowerPath); ok {
 		return entry.Role
 	}
 	return 0
@@ -416,37 +550,74 @@ func (s *Server) matchExactPath(entryPath, actual string) bool {
 }
 
 func (s *Server) matchTemplatePath(template, actual string) bool {
-	templates := strings.Split(template, "/")
-	segments := strings.Split(actual, "/")
-	if len(templates) != len(segments) {
-		return false
-	}
-	for i := 0; i < len(templates); i++ {
-		if templates[i] == segments[i] || strings.HasPrefix(templates[i], ":") {
-			continue
+	ti, ai := 0, 0
+	for {
+		tEnd := strings.IndexByte(template[ti:], '/')
+		aEnd := strings.IndexByte(actual[ai:], '/')
+		if (tEnd == -1) != (aEnd == -1) {
+			return false
 		}
-		return false
+
+		var tSeg, aSeg string
+		if tEnd == -1 {
+			tSeg = template[ti:]
+			aSeg = actual[ai:]
+		} else {
+			tSeg = template[ti : ti+tEnd]
+			aSeg = actual[ai : ai+aEnd]
+		}
+
+		if tSeg != aSeg && (len(tSeg) == 0 || tSeg[0] != ':') {
+			return false
+		}
+
+		if tEnd == -1 {
+			return true
+		}
+		ti += tEnd + 1
+		ai += aEnd + 1
 	}
-	return true
 }
 
 // Start configures proxies/templates and starts listening on port until Shutdown is called.
 func (s *Server) Start(port int) error {
-	if err := s.engine.SetTrustedProxies(s.trustedProxies); err != nil {
+	s.mu.RLock()
+	secretsErr := s.secretsErr
+	trustedProxies := append([]string(nil), s.trustedProxies...)
+	proxies := append([]reverseProxyConfig(nil), s.proxies...)
+	templatesPath := s.templatesPath
+	readTimeout := s.readTimeout
+	writeTimeout := s.writeTimeout
+	idleTimeout := s.idleTimeout
+	s.mu.RUnlock()
+
+	if secretsErr != nil {
+		return fmt.Errorf("invalid secrets: %w", secretsErr)
+	}
+
+	if err := s.engine.SetTrustedProxies(trustedProxies); err != nil {
 		return fmt.Errorf("invalid trusted proxies: %w", err)
 	}
 
-	for _, p := range s.proxies {
+	type builtProxy struct {
+		path    string
+		handler gin.HandlerFunc
+	}
+	builtProxies := make([]builtProxy, 0, len(proxies))
+	for _, p := range proxies {
 		handler, err := reverseProxy(p.target, p.headers)
 		if err != nil {
 			return err
 		}
+		builtProxies = append(builtProxies, builtProxy{path: p.path, handler: handler})
+	}
+	for _, bp := range builtProxies {
 		// Proxied routes are authenticated like any API route; use WithSkipPath to expose public upstreams.
-		s.engine.Any(p.path, disableCache(), s.apiKeyValidator(), s.tokenValidator(), handler)
+		s.engine.Any(bp.path, disableCache(), s.apiKeyValidator(), s.tokenValidator(), bp.handler)
 	}
 
-	if len(s.templatesPath) > 0 {
-		s.engine.LoadHTMLGlob(s.templatesPath)
+	if len(templatesPath) > 0 {
+		s.engine.LoadHTMLGlob(templatesPath)
 	}
 
 	if port == 0 {
@@ -457,9 +628,9 @@ func (s *Server) Start(port int) error {
 		Addr:              fmt.Sprintf(":%d", port),
 		Handler:           s.engine,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       s.readTimeout,
-		WriteTimeout:      s.writeTimeout,
-		IdleTimeout:       s.idleTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    1 << 20, // 1 MiB
 	}
 
@@ -517,7 +688,9 @@ func (s *Server) AddRESTEndpoints(endpoints ...RestEndpoint) *Server {
 			group = s.engine.Group("/")
 		}
 
-		s.recordAPIPrefix(group.BasePath())
+		s.mu.Lock()
+		s.recordAPIPrefixLocked(group.BasePath())
+		s.mu.Unlock()
 
 		// Apply middlewares BEFORE registering routes so Gin includes them in every route's handler chain.
 		group.Use(
@@ -526,10 +699,15 @@ func (s *Server) AddRESTEndpoints(endpoints ...RestEndpoint) *Server {
 			s.tokenValidator(),
 		)
 
-		for _, entry := range ep.RestEntries() {
+		entries := ep.RestEntries()
+		for _, entry := range entries {
 			group.Handle(entry.Method, entry.Path, entry.Handler)
+		}
+		s.mu.Lock()
+		for _, entry := range entries {
 			s.entries[strings.ToLower(entry.ID(group.BasePath()))] = entry
 		}
+		s.mu.Unlock()
 	}
 	return s
 }
@@ -537,7 +715,9 @@ func (s *Server) AddRESTEndpoints(endpoints ...RestEndpoint) *Server {
 // AddAgentEndpoint mounts an http.Handler under /agent/<agentPath>/*any with cache and auth middleware.
 func (s *Server) AddAgentEndpoint(agentPath string, handler http.Handler) *Server {
 	group := s.engine.Group("/agent")
-	s.recordAPIPrefix(group.BasePath())
+	s.mu.Lock()
+	s.recordAPIPrefixLocked(group.BasePath())
+	s.mu.Unlock()
 	group.Use(
 		disableCache(),
 		s.apiKeyValidator(),
@@ -550,7 +730,9 @@ func (s *Server) AddAgentEndpoint(agentPath string, handler http.Handler) *Serve
 // AddHandler mounts an http.Handler under <basePath>/*any with cache and auth middleware.
 func (s *Server) AddHandler(basePath string, handler http.Handler) *Server {
 	group := s.engine.Group(basePath)
-	s.recordAPIPrefix(group.BasePath())
+	s.mu.Lock()
+	s.recordAPIPrefixLocked(group.BasePath())
+	s.mu.Unlock()
 	group.Use(
 		disableCache(),
 		s.apiKeyValidator(),
@@ -576,10 +758,20 @@ func (s *Server) AddStaticEndpoint(staticPath, folder string) *Server {
 // AddNFallbackPath serves fallbackPath (e.g. SPA index.html) for unmatched non-API, non-extension GET/HEAD routes.
 func (s *Server) AddNFallbackPath(fallbackPath string) *Server {
 	s.engine.NoRoute(func(c *gin.Context) {
-		p := c.Request.URL.Path
+		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+			c.Status(http.StatusNotFound)
+			return
+		}
 
-		for _, prefix := range s.apiPrefixes {
-			if p == prefix || strings.HasPrefix(p, prefix+"/") {
+		p := c.Request.URL.Path
+		lowerPath := strings.ToLower(p)
+
+		s.mu.RLock()
+		prefixes := append([]string(nil), s.apiPrefixes...)
+		s.mu.RUnlock()
+
+		for _, prefix := range prefixes {
+			if lowerPath == prefix || strings.HasPrefix(lowerPath, prefix+"/") {
 				c.Status(http.StatusNotFound)
 				return
 			}
@@ -609,9 +801,12 @@ func (s *Server) registerWSEndpoint(ep IWSEndpointConfig, authenticated bool) {
 		s.registries[ep.Group()] = registry
 		go registry.Start()
 	}
+	if !authenticated {
+		s.skipList["get "+strings.ToLower(ep.Path())] = TOKEN
+	}
 	s.mu.Unlock()
 
-	listener := NewListener(registry, ep)
+	listener := newListenerWithOriginProvider(registry, ep, s.snapshotAllowedWSOrigins)
 	handler := func(c *gin.Context) {
 		listener.ListenForWSConnections(c.Writer, c.Request)
 	}
@@ -621,7 +816,6 @@ func (s *Server) registerWSEndpoint(ep IWSEndpointConfig, authenticated bool) {
 		return
 	}
 
-	s.skipList["get "+strings.ToLower(ep.Path())] = TOKEN
 	s.engine.GET(ep.Path(), handler)
 }
 
@@ -696,21 +890,34 @@ func (s *Server) apiKeyValidator() gin.HandlerFunc {
 			return
 		}
 
-		if s.matchWhiteList(c.Request.URL.Path) {
+		rawPath := c.Request.URL.Path
+		if s.matchWhiteList(rawPath) {
 			c.Next()
 			return
 		}
 
-		flag := s.getEntrySkipFlag(c.Request.Method, c.FullPath(), c.Request.URL.Path)
+		lowerPath := strings.ToLower(rawPath)
+		s.mu.RLock()
+		restPath := s.normalizeRestPathLocked(lowerPath)
+		flag := s.getEntrySkipFlagLocked(c.Request.Method, c.FullPath(), rawPath, lowerPath, restPath)
+		apiKeyValidatorFn := s.apiKeyValidatorFn
+		oauthValidatorFn := s.oauthValidatorFn
+		appNameCfg := s.appName
+		tu, secretsErr := s.resolveTokenUtilsLocked()
+		s.mu.RUnlock()
+
 		if flag&APIKEY == APIKEY {
 			c.Next()
 			return
 		}
 
-		restPath := s.normalizeRestPath(c.Request.URL.Path)
+		if secretsErr != nil || tu == nil {
+			writeAuthError(c, http.StatusForbidden, "invalid API key")
+			return
+		}
 
 		// Legacy AES-CTR decryption never fails, so without an app name/ACL check any hex string would pass.
-		if s.apiKeyValidatorFn == nil && len(s.appName) == 0 && utils.TokenUtils().LegacyCTRFallbackEnabled() {
+		if apiKeyValidatorFn == nil && len(appNameCfg) == 0 && tu.LegacyCTRFallbackEnabled() {
 			logger.Warn("legacy CTR API key fallback requires WithAppName or WithApiKeyValidator; rejecting request")
 			writeAuthError(c, http.StatusForbidden, "invalid API key")
 			return
@@ -718,11 +925,11 @@ func (s *Server) apiKeyValidator() gin.HandlerFunc {
 
 		// OAuth access token path: when an OAuth validator is configured and a valid JWT
 		// carries a non-empty ClientId, enforce it instead of requiring X-API-KEY.
-		if s.oauthValidatorFn != nil {
+		if oauthValidatorFn != nil {
 			if token := TokenFromRequest(c); len(token) > 0 {
-				if td, err := utils.TokenUtils().ParseToken(token); err == nil && len(td.ClientId) > 0 {
+				if td, err := tu.ParseToken(token); err == nil && len(td.ClientId) > 0 {
 					c.Set(tokenContextKey, td)
-					if err := s.oauthValidatorFn(td, restPath, c.Request.Method); err != nil {
+					if err := oauthValidatorFn(td, restPath, c.Request.Method); err != nil {
 						writeAuthError(c, http.StatusForbidden, "OAuth token unauthorized for this resource")
 					} else {
 						c.Next()
@@ -733,18 +940,18 @@ func (s *Server) apiKeyValidator() gin.HandlerFunc {
 		}
 
 		apiKey := c.GetHeader("X-API-KEY")
-		appName, err := utils.TokenUtils().ParseApiKey(apiKey)
+		appName, err := tu.ParseApiKey(apiKey)
 		if err != nil {
 			writeAuthError(c, http.StatusForbidden, "invalid API key")
 			return
 		}
 
-		if s.apiKeyValidatorFn != nil {
-			if err := s.apiKeyValidatorFn(appName, restPath, c.Request.Method); err != nil {
+		if apiKeyValidatorFn != nil {
+			if err := apiKeyValidatorFn(appName, restPath, c.Request.Method); err != nil {
 				writeAuthError(c, http.StatusForbidden, "API key unauthorized for this resource")
 				return
 			}
-		} else if len(s.appName) > 0 && s.appName != appName {
+		} else if len(appNameCfg) > 0 && appNameCfg != appName {
 			writeAuthError(c, http.StatusForbidden, "invalid API key")
 			return
 		}
@@ -761,39 +968,53 @@ func (s *Server) tokenValidator() gin.HandlerFunc {
 			return
 		}
 
-		if s.matchWhiteList(c.Request.URL.Path) {
+		rawPath := c.Request.URL.Path
+		if s.matchWhiteList(rawPath) {
 			c.Next()
 			return
 		}
 
-		flag := s.getEntrySkipFlag(c.Request.Method, c.FullPath(), c.Request.URL.Path)
+		lowerPath := strings.ToLower(rawPath)
+		s.mu.RLock()
+		restPath := s.normalizeRestPathLocked(lowerPath)
+		flag := s.getEntrySkipFlagLocked(c.Request.Method, c.FullPath(), rawPath, lowerPath, restPath)
+		roles := s.getEntryRoleFlagLocked(c.Request.Method, c.FullPath(), lowerPath)
+		tokenValidatorFn := s.tokenValidatorFn
+		maxSessionLifetime := s.maxSessionLifetime
+		tu, secretsErr := s.resolveTokenUtilsLocked()
+		s.mu.RUnlock()
+
 		if flag&SKIP_TOKEN == SKIP_TOKEN {
 			c.Next()
 			return
 		}
 
-		var td *TokenData
+		if secretsErr != nil || tu == nil {
+			writeAuthError(c, http.StatusUnauthorized, "invalid auth token")
+			return
+		}
+
+		var td *model.TokenData
 		if cached, exists := c.Get(tokenContextKey); exists {
-			if parsed, ok := cached.(*TokenData); ok {
+			if parsed, ok := cached.(*model.TokenData); ok {
 				td = parsed
 			}
 		}
 		if td == nil {
-			td = getTokenData(c)
+			td = getTokenData(c, tu)
 			if td == nil {
 				return
 			}
 			c.Set(tokenContextKey, td)
 		}
 
-		if s.tokenValidatorFn != nil {
-			if err := s.tokenValidatorFn(td); err != nil {
+		if tokenValidatorFn != nil {
+			if err := tokenValidatorFn(td); err != nil {
 				writeAuthError(c, http.StatusUnauthorized, "invalid auth token")
 				return
 			}
 		}
 
-		roles := s.getEntryRoleFlag(c.Request.Method, c.FullPath(), c.Request.URL.Path)
 		if roles > 0 && roles&td.SubjectRole == 0 {
 			writeAuthError(c, http.StatusUnauthorized, "user role not authorized")
 			return
@@ -812,14 +1033,14 @@ func (s *Server) tokenValidator() gin.HandlerFunc {
 			renewed.IssuedAt = now // legacy token without issue time: start the session clock now
 		}
 		renewed.ExpiresIn = now + tokenRenewalWindow.Milliseconds()
-		if s.maxSessionLifetime > 0 {
-			renewed.ExpiresIn = min(renewed.ExpiresIn, renewed.IssuedAt+s.maxSessionLifetime.Milliseconds())
+		if maxSessionLifetime > 0 {
+			renewed.ExpiresIn = min(renewed.ExpiresIn, renewed.IssuedAt+maxSessionLifetime.Milliseconds())
 		}
 		if renewed.ExpiresIn <= td.ExpiresIn {
 			c.Next()
 			return
 		}
-		token, err := utils.TokenUtils().CreateToken(&renewed)
+		token, err := tu.CreateToken(&renewed)
 		if err != nil {
 			writeAuthError(c, http.StatusInternalServerError, "error renewing auth token")
 			return
@@ -829,13 +1050,13 @@ func (s *Server) tokenValidator() gin.HandlerFunc {
 	}
 }
 
-func getTokenData(c *gin.Context) *TokenData {
+func getTokenData(c *gin.Context, tu *utils.TokenUtilsStruct) *model.TokenData {
 	token := TokenFromRequest(c)
 	if len(token) == 0 {
 		writeAuthError(c, http.StatusUnauthorized, "missing auth token")
 		return nil
 	}
-	td, err := utils.TokenUtils().ParseToken(token)
+	td, err := tu.ParseToken(token)
 	if err != nil {
 		writeAuthError(c, http.StatusUnauthorized, "invalid auth token")
 		return nil
@@ -843,10 +1064,25 @@ func getTokenData(c *gin.Context) *TokenData {
 	return td
 }
 
+func (s *Server) attachTokenUtils() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		s.mu.RLock()
+		tu, err := s.resolveTokenUtilsLocked()
+		s.mu.RUnlock()
+		if err == nil && tu != nil {
+			c.Set(tokenUtilsContextKey, tu)
+		}
+		c.Next()
+	}
+}
+
 func (s *Server) maxBodyLimiter() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if s.maxBodyBytes > 0 && c.Request.Body != nil {
-			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, s.maxBodyBytes)
+		s.mu.RLock()
+		maxBytes := s.maxBodyBytes
+		s.mu.RUnlock()
+		if maxBytes > 0 && c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
 		}
 		c.Next()
 	}
@@ -869,47 +1105,50 @@ func (s *Server) corsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
 		reflected := false
+		wildcard := false
+		hdr := c.Writer.Header()
+
+		s.mu.RLock()
 		if len(s.allowedOrigins) > 0 {
 			for _, allowed := range s.allowedOrigins {
 				if allowed == "*" {
-					c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
+					hdr.Set("Access-Control-Allow-Origin", "*")
+					wildcard = true
 					break
 				}
 				if origin != "" && origin == allowed {
-					c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
-					c.Writer.Header().Set("Vary", "Origin")
+					hdr.Set("Access-Control-Allow-Origin", origin)
 					reflected = true
 					break
 				}
 			}
 		} else if origin == "http://localhost:4200" || origin == "http://localhost:3000" {
-			c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
-			c.Writer.Header().Set("Vary", "Origin")
+			hdr.Set("Access-Control-Allow-Origin", origin)
 			reflected = true
+		}
+
+		if !wildcard {
+			if _, ok := s.headers["Vary"]; !ok {
+				hdr.Add("Vary", "Origin")
+			}
 		}
 
 		if reflected {
 			if _, ok := s.headers["Access-Control-Allow-Credentials"]; !ok {
-				c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
+				hdr.Set("Access-Control-Allow-Credentials", "true")
 			}
 		}
 
 		for k, v := range s.headers {
-			c.Writer.Header().Set(k, v)
+			hdr.Set(k, v)
 		}
 
-		defaultHeaders := map[string]string{
-			"Access-Control-Allow-Methods":  "GET,POST,PUT,PATCH,DELETE,OPTIONS,HEAD",
-			"Access-Control-Allow-Headers":  "Origin, Content-Type, Accept, Cache-Control, Authorization, X-API-KEY, X-ACCESS-TOKEN, X-TIMEZONE, X-TIMEZONE-OFFSET, X-Requested-With",
-			"Access-Control-Expose-Headers": "X-API-KEY, X-ACCESS-TOKEN, X-TIMEZONE, X-TIMEZONE-OFFSET, Content-Disposition, Content-Filename",
-			"Access-Control-Max-Age":        "86400",
-		}
-
-		for k, v := range defaultHeaders {
-			if _, ok := s.headers[k]; !ok {
-				c.Writer.Header().Set(k, v)
+		for _, pair := range defaultCORSHeaders {
+			if _, ok := s.headers[pair.key]; !ok {
+				hdr.Set(pair.key, pair.value)
 			}
 		}
+		s.mu.RUnlock()
 
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)
@@ -922,7 +1161,10 @@ func (s *Server) corsMiddleware() gin.HandlerFunc {
 
 func (s *Server) apiVersion() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Header("X-API-VERSION", s.version)
+		s.mu.RLock()
+		version := s.version
+		s.mu.RUnlock()
+		c.Header("X-API-VERSION", version)
 	}
 }
 
@@ -931,8 +1173,9 @@ func reverseProxy(target string, headers map[string]string) (gin.HandlerFunc, er
 	if err != nil {
 		return nil, fmt.Errorf("invalid reverse proxy target %q: %w", target, err)
 	}
-	if remote.Scheme == "" || remote.Host == "" {
-		return nil, fmt.Errorf("invalid reverse proxy target %q: missing scheme or host", target)
+	scheme := strings.ToLower(remote.Scheme)
+	if (scheme != "http" && scheme != "https") || remote.Host == "" {
+		return nil, fmt.Errorf("invalid reverse proxy target %q: scheme must be http or https with non-empty host", target)
 	}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()

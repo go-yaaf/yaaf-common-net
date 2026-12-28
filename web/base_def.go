@@ -1,13 +1,12 @@
 package web
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 )
 
-// RestEntry represent a single HTTP REST call
+// RestEntry represents a single HTTP REST call.
 type RestEntry struct {
 	Path    string          // Rest method path
 	Method  string          // HTTP method verb
@@ -16,9 +15,9 @@ type RestEntry struct {
 	Role    int             // Role flags
 }
 
-// ID returns the unique ID of the REST entry
+// ID returns the unique ID of the REST entry.
 func (b *RestEntry) ID(base string) string {
-	return fmt.Sprintf("%s %s", b.Method, joinRoutePath(base, b.Path))
+	return b.Method + " " + joinRoutePath(base, b.Path)
 }
 
 func joinRoutePath(base, sub string) string {

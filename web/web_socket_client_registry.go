@@ -9,41 +9,24 @@ import (
 type DefaultClientRegistry struct {
 	sync.RWMutex
 	Connections map[string]IWSClient
-	register    chan IWSClient
-	unregister  chan IWSClient
-	broadcast   chan []byte
 	stop        chan struct{}
 	stopOnce    sync.Once
 }
 
-// NewClientRegistry creates a new DefaultClientRegistry with initialized channels.
+// NewClientRegistry creates a new DefaultClientRegistry.
 func NewClientRegistry(group string) IWSClientRegistry {
 	return &DefaultClientRegistry{
 		Connections: make(map[string]IWSClient),
-		register:    make(chan IWSClient, 64),
-		unregister:  make(chan IWSClient, 64),
-		broadcast:   make(chan []byte, 64),
 		stop:        make(chan struct{}),
 	}
 }
 
-// Start runs the registry event loop until Stop is called.
+// Start blocks until Stop is called.
 func (r *DefaultClientRegistry) Start() {
-	for {
-		select {
-		case <-r.stop:
-			return
-		case c := <-r.register:
-			r.RegisterClient(c)
-		case c := <-r.unregister:
-			r.UnregisterClient(c)
-		case msg := <-r.broadcast:
-			r.Broadcast(msg)
-		}
-	}
+	<-r.stop
 }
 
-// Stop halts the event loop and closes all connected clients outside the registry lock.
+// Stop halts the registry and closes all connected clients outside the registry lock.
 func (r *DefaultClientRegistry) Stop() {
 	r.stopOnce.Do(func() {
 		if r.stop != nil {
@@ -64,7 +47,7 @@ func (r *DefaultClientRegistry) Stop() {
 	})
 }
 
-// RegisterClient registers a newly connected client.
+// RegisterClient registers a newly connected client, closing any replaced client with the same ID outside the lock.
 func (r *DefaultClientRegistry) RegisterClient(wsc IWSClient) {
 	if wsc == nil {
 		return
@@ -74,11 +57,18 @@ func (r *DefaultClientRegistry) RegisterClient(wsc IWSClient) {
 	if r.Connections == nil {
 		r.Connections = make(map[string]IWSClient)
 	}
-	r.Connections[wsc.ID()] = wsc
+	id := wsc.ID()
+	old := r.Connections[id]
+	r.Connections[id] = wsc
 	r.Unlock()
+
+	if old != nil && old != wsc {
+		_ = old.Close()
+	}
 }
 
 // TryRegisterClient atomically checks maxClients and registers wsc if under capacity.
+// Any replaced client with the same ID is closed outside the lock.
 func (r *DefaultClientRegistry) TryRegisterClient(wsc IWSClient, maxClients int) bool {
 	if wsc == nil {
 		return false
@@ -88,12 +78,18 @@ func (r *DefaultClientRegistry) TryRegisterClient(wsc IWSClient, maxClients int)
 	if r.Connections == nil {
 		r.Connections = make(map[string]IWSClient)
 	}
-	if maxClients > 0 && len(r.Connections) >= maxClients {
+	id := wsc.ID()
+	old := r.Connections[id]
+	if old == nil && maxClients > 0 && len(r.Connections) >= maxClients {
 		r.Unlock()
 		return false
 	}
-	r.Connections[wsc.ID()] = wsc
+	r.Connections[id] = wsc
 	r.Unlock()
+
+	if old != nil && old != wsc {
+		_ = old.Close()
+	}
 	return true
 }
 
@@ -133,16 +129,25 @@ func (r *DefaultClientRegistry) Client(id string) IWSClient {
 	return conn
 }
 
-// Broadcast queues a message to all connected clients without holding the registry lock during sends.
+// Broadcast queues a single shared copy of msg to all connected clients without holding the registry lock during sends.
 func (r *DefaultClientRegistry) Broadcast(msg []byte) {
 	r.RLock()
+	if len(r.Connections) == 0 {
+		r.RUnlock()
+		return
+	}
 	clients := make([]IWSClient, 0, len(r.Connections))
 	for _, c := range r.Connections {
 		clients = append(clients, c)
 	}
 	r.RUnlock()
 
+	payload := append([]byte(nil), msg...)
 	for _, c := range clients {
-		_ = c.SendRaw(msg)
+		if ws, ok := c.(*WSClient); ok {
+			_ = ws.sendOwned(payload)
+		} else {
+			_ = c.SendRaw(payload)
+		}
 	}
 }
